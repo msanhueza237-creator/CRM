@@ -619,6 +619,7 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
   const [localError, setLocalError] = useState("");
   const [preparingExcel, setPreparingExcel] = useState(false);
   const [completeReport, setCompleteReport] = useState(false);
+  const [generalListPreview, setGeneralListPreview] = useState(false);
   const selectedProfile = factoExcelProfiles.find((item) => item.id === profile)!;
   const supportBatches = data.batches.filter((batch) => excelProfile ? batch.import_profile === excelProfile : ["COLLECTIONS", "CHECKS", "PAYMENTS"].includes(batch.source_type));
   const normalizedQuery = normalize(query);
@@ -682,7 +683,7 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
   async function prepareFactoExcel() {
     if (!file || preparingExcel) return;
     setLocalError("");
-    if (profile === "facto_unpaid_documents" && (!completeReport || !fromDate || !toDate || fromDate > toDate || toDate > today())) {
+    if (profile === "facto_unpaid_documents" && !generalListPreview && (!completeReport || !fromDate || !toDate || fromDate > toDate || toDate > today())) {
       setLocalError("Confirma el reporte completo y revisa las fechas del período.");
       return;
     }
@@ -700,7 +701,7 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
         fileName: file.name,
         fromDate,
         toDate,
-        completeReport,
+        completeReport: generalListPreview ? false : completeReport,
       }));
     } catch (caught) {
       setLocalError(caught instanceof Error ? caught.message : "No se pudo analizar el respaldo Facto.");
@@ -731,15 +732,16 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
     <div className="accounting-facto-support-grid" hidden={!excelOnly && Boolean(documentId)}>
       <section className="panel accounting-import-card">
         <div className="accounting-panel-heading"><div><p>Información complementaria</p><h2>{excelProfile === "facto_checks_banco_estado" ? "Cargar listado de cheques Facto" : "Cargar Excel de Facto"}</h2><span>Se conserva el archivo original, se previsualiza y solo después de confirmar se integra.</span></div><FileSpreadsheet size={24} /></div>
-        {!excelProfile ? <label>Contenido del archivo<select disabled={preparingExcel} value={profile} onChange={(event) => { setProfile(event.target.value as AccountingFactoExcelProfile); setCompleteReport(false); setLocalError(""); }}>{factoExcelProfiles.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label> : null}
+        {!excelProfile ? <label>Contenido del archivo<select disabled={preparingExcel} value={profile} onChange={(event) => { setProfile(event.target.value as AccountingFactoExcelProfile); setCompleteReport(false); setGeneralListPreview(false); setLocalError(""); }}>{factoExcelProfiles.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label> : null}
         <p className="accounting-profile-help">{selectedProfile.help}</p>
         {profile === "facto_unpaid_documents" ? <>
           <div className="accounting-form-grid"><label>Emisión desde<input disabled={preparingExcel} type="date" value={fromDate} onChange={(event) => { setFromDate(event.target.value); setCompleteReport(false); }} /></label><label>Emisión hasta<input disabled={preparingExcel} type="date" max={today()} value={toDate} onChange={(event) => { setToDate(event.target.value); setCompleteReport(false); }} /></label></div>
-          <label className="accounting-report-confirmation"><input type="checkbox" disabled={preparingExcel} checked={completeReport} onChange={(event) => setCompleteReport(event.target.checked)} /><span>El reporte incluye todos los documentos impagos del período, sin filtros de cliente, proveedor ni tipo de documento.</span></label>
+          <label className="accounting-report-confirmation"><input type="checkbox" disabled={preparingExcel} checked={generalListPreview} onChange={(event) => { setGeneralListPreview(event.target.checked); setCompleteReport(false); }} /><span>Solo previsualizar listado general Facto (Documento / Folio Documento). No declara una cartera completa ni actualiza saldos.</span></label>
+          {!generalListPreview ? <label className="accounting-report-confirmation"><input type="checkbox" disabled={preparingExcel} checked={completeReport} onChange={(event) => setCompleteReport(event.target.checked)} /><span>El reporte incluye todos los documentos impagos del período, sin filtros de cliente, proveedor ni tipo de documento.</span></label> : <p className="accounting-table-note">El servidor verificará el formato. Un reporte antiguo sigue requiriendo la confirmación de cartera completa.</p>}
         </> : null}
         <label className="accounting-file-drop"><Upload size={30} /><strong>{file?.name || "Selecciona un archivo Excel"}</strong><span>XLS o XLSX · máximo 25 MB · original privado</span><input disabled={preparingExcel} accept=".xls,.xlsx" type="file" onChange={(event) => { setFile(event.target.files?.[0] || null); setCompleteReport(false); setLocalError(""); }} /></label>
         {localError ? <div className="accounting-local-error"><AlertTriangle size={16} />{localError}</div> : null}
-        <button className="primary-button" disabled={!file || Boolean(busy) || preparingExcel || (profile === "facto_unpaid_documents" && (!completeReport || !fromDate || !toDate || fromDate > toDate || toDate > today()))} type="button" onClick={() => void prepareFactoExcel()}><Search size={17} /> {preparingExcel ? "Validando Excel…" : "Previsualizar y validar"}</button>
+        <button className="primary-button" disabled={!file || Boolean(busy) || preparingExcel || (profile === "facto_unpaid_documents" && !generalListPreview && (!completeReport || !fromDate || !toDate || fromDate > toDate || toDate > today()))} type="button" onClick={() => void prepareFactoExcel()}><Search size={17} /> {preparingExcel ? "Validando Excel…" : "Previsualizar y validar"}</button>
       </section>
       <section className="panel accounting-import-history">
         <div className="accounting-panel-heading"><div><p>Respaldo y trazabilidad</p><h2>{excelProfile === "facto_checks_banco_estado" ? "Historial de cheques" : "Archivos complementarios"}</h2><span>No reemplazan cartolas bancarias ni crean ingresos duplicados.</span></div></div>
@@ -803,24 +805,30 @@ function FactoReceivablesPreviewDialog({ detail, busy, close, runAction }: {
 }
 
 function FactoExcelPreviewDialog({ preview, busy, close, runAction }: { preview: AccountingFactoExcelPreview; busy: string; close: () => void; runAction: ActionRunner }) {
+  const previewOnly = preview.summary.preview_only === true
+    || preview.batch.summary?.preview_only === true
+    || preview.summary.source_format === "facto_generic_documents_v1"
+    || preview.rows.some((row) => row.data.source_format === "facto_generic_documents_v1");
   const columns = factoPreviewColumns(preview.profile);
   const checks = preview.profile === "facto_checks_banco_estado";
   async function confirm() {
+    if (previewOnly) return;
     const completed = await runAction("confirm-facto-excel", () => confirmAccountingFactoExcel(preview.batch.id), checks ? "Cartera de cheques actualizada. Sin generar pagos, movimientos bancarios ni asientos." : "Archivo Facto respaldado e integrado sin duplicar documentos ni pagos.");
     if (completed) close();
   }
   return <div className="accounting-modal-backdrop"><section className="accounting-modal wide accounting-facto-excel-preview" role="dialog" aria-modal="true" aria-label="Revisar Excel Facto">
-    <div className="accounting-modal-heading"><div><p>Revisión del respaldo</p><h2>{factoProfileLabel(preview.profile)}</h2><span>{preview.batch.file_name}</span></div><button className="icon-button" aria-label="Cerrar" type="button" onClick={close}><X /></button></div>
+    <div className="accounting-modal-heading"><div><p>Revisión del respaldo</p><h2>{previewOnly ? "Listado general Facto · solo previsualización" : factoProfileLabel(preview.profile)}</h2><span>{preview.batch.file_name}</span></div><button className="icon-button" aria-label="Cerrar" type="button" onClick={close}><X /></button></div>
     <div className="accounting-preview-kpis"><span><strong>{preview.summary.total}</strong>Filas</span><span className="positive"><strong>{checks ? number(preview.summary.checks_new) : preview.summary.new}</strong>{checks ? "Cheques nuevos" : "Nuevas"}</span><span><strong>{checks ? number(preview.summary.checks_update) : preview.summary.duplicates}</strong>{checks ? "Cheques a actualizar" : "Duplicadas"}</span><span className="warning"><strong>{preview.summary.errors}</strong>Con errores</span></div>
     {checks ? <p className="accounting-table-note"><strong>{clp(preview.summary.amount_clp)}</strong> informados en el archivo · {number(preview.summary.checks_total)} cheques identificados. No es saldo bancario disponible.</p> : null}
+    {previewOnly ? <div className="accounting-review-note" role="status"><ShieldCheck size={16} /><span>Solo lectura: no se aplicarán registros ni se cerrarán documentos ausentes. Los saldos son informados por el archivo, no una cartera completa. Total Impuestos se conserva como agregado sin desglose de IVA.</span></div> : null}
     {preview.warnings.map((warning) => <div className="accounting-review-note" key={warning}><AlertTriangle size={16} />{warning}</div>)}
     {preview.profile === "facto_unpaid_documents" ? <>
       <div className="accounting-preview-kpis"><span><strong>{preview.summary.receivables_complete === false ? "Sin cambios" : clp(preview.summary.receivables_total_clp)}</strong>Saldo por cobrar CLP<small>{number(preview.summary.receivables_documents)} documentos emitidos</small></span><span><strong>{preview.summary.payables_complete === false ? "Sin cambios" : clp(preview.summary.payables_total_clp)}</strong>Saldo por pagar CLP<small>{number(preview.summary.payables_documents)} documentos recibidos</small></span></div>
       {number(preview.summary.adjustment_documents) > 0 ? <p className="accounting-table-note">{number(preview.summary.adjustment_documents)} notas de crédito: respaldo documental, no deuda adicional.</p> : null}
     </> : null}
     <Table headers={["Fila", ...columns.headers, "Validación"]}>{preview.rows.slice(0, 200).map((row) => <tr key={`${row.row_number}-${row.fingerprint}`}><td data-label="Fila">{row.data.source_sheet ? `${row.data.source_sheet} · ${row.data.source_row}` : row.row_number}</td>{columns.values(row.data).map((cell, index) => <td data-label={columns.headers[index]} key={`${row.fingerprint}-${columns.headers[index]}`}>{cell}</td>)}<td data-label="Validación"><Status value={row.errors.length ? row.errors.join(" ") : "Correcto"} tone={row.errors.length ? "danger" : "success"} /></td></tr>)}</Table>
-    {preview.summary.total > 200 ? <p className="accounting-table-note">Se muestran 200 de {preview.summary.total} filas; al confirmar se procesará el archivo completo.</p> : null}
-    <div className="accounting-modal-actions"><button className="ghost-button" type="button" onClick={close}>Cancelar</button><button className="primary-button" disabled={Boolean(busy) || Number(preview.summary.new) === 0 || ((checks || preview.profile === "facto_unpaid_documents") && Number(preview.summary.errors) > 0)} type="button" onClick={() => void confirm()}>{busy === "confirm-facto-excel" ? "Integrando…" : checks ? "Confirmar y actualizar cheques" : `Confirmar ${preview.summary.new} registros`}</button></div>
+    {preview.summary.total > 200 ? <p className="accounting-table-note">Se muestran 200 de {preview.summary.total} filas{previewOnly ? "; el archivo no se aplicará." : "; al confirmar se procesará el archivo completo."}</p> : null}
+    <div className="accounting-modal-actions"><button className="ghost-button" type="button" onClick={close}>{previewOnly ? "Cerrar" : "Cancelar"}</button>{!previewOnly ? <button className="primary-button" disabled={Boolean(busy) || Number(preview.summary.new) === 0 || ((checks || preview.profile === "facto_unpaid_documents") && Number(preview.summary.errors) > 0)} type="button" onClick={() => void confirm()}>{busy === "confirm-facto-excel" ? "Integrando…" : checks ? "Confirmar y actualizar cheques" : `Confirmar ${preview.summary.new} registros`}</button> : null}</div>
   </section></div>;
 }
 

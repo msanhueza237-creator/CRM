@@ -1525,6 +1525,7 @@ async function previewImport(rest: RestClient, profile: Profile, payload: JsonRe
     entityId,
     bankAccount,
     preview.rows,
+    preview.requires_existing_account === true,
   );
   const valid = preview.rows.filter((row) => !row.errors.length && !duplicateRows.has(row.row_number));
   const invalid = preview.rows.filter((row) => row.errors.length);
@@ -1541,7 +1542,9 @@ async function previewImport(rest: RestClient, profile: Profile, payload: JsonRe
     new_count: valid.length,
     duplicate_count: duplicates.length,
     error_count: invalid.length,
-    summary: { currency: preview.currency, account_hint: preview.account_hint, warnings: preview.warnings },
+    summary: { currency: preview.currency, account_hint: preview.account_hint, warnings: preview.warnings,
+      ...(preview.requires_existing_account ? { requires_existing_account: true, bank_account_id: bankAccount.id } : {}),
+    },
     imported_by: profile.id,
     updated_at: new Date().toISOString(),
   };
@@ -1572,12 +1575,13 @@ async function previewImport(rest: RestClient, profile: Profile, payload: JsonRe
   };
 }
 
-async function existingBankDuplicateRows(rest: RestClient, entityId: string, bankAccount: JsonRecord, previewInput: unknown[]) {
+async function existingBankDuplicateRows(rest: RestClient, entityId: string, bankAccount: JsonRecord, previewInput: unknown[], exactAccountOnly = false) {
   const duplicateRows = new Set<number>();
   const previewRows = previewInput.map(asObject);
   const validRows = previewRows.filter((row) => !Array.isArray(row.errors) || row.errors.length === 0);
   if (!validRows.length) return duplicateRows;
-  const relatedAccounts = await selectAllRows(rest,
+  // For the new Scotiabank export, a coincident movement on another account is not a duplicate.
+  const relatedAccounts = exactAccountOnly ? [{ id: requiredUuid(bankAccount.id) }] : await selectAllRows(rest,
     `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&institution=eq.${encodeURIComponent(String(bankAccount.institution || ""))}&currency=eq.${encodeURIComponent(String(bankAccount.currency || "CLP"))}`,
   );
   const accountIds = relatedAccounts.map((row) => String(row.id)).filter(Boolean);
@@ -1704,7 +1708,7 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
   const preview = await parseFactoExcelWorkbook(bytes, requestedProfile);
   const today = new Date().toISOString().slice(0, 10);
   let portfolioSummary: JsonRecord = {};
-  if (preview.profile === "facto_unpaid_documents") {
+  if (preview.profile === "facto_unpaid_documents" && preview.summary.preview_only !== true) {
     if (payload.completeReport !== true) throw new HttpError(400, "Confirma que el reporte de impagos está completo y sin filtros de cliente o proveedor.");
     const coverageTo = payload.toDate ? requiredDate(payload.toDate) : today;
     const coverageFrom = payload.fromDate ? requiredDate(payload.fromDate) : `${coverageTo.slice(0, 4)}-01-01`;
@@ -1800,6 +1804,11 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   if (!["COLLECTIONS", "PAYMENTS", "CHECKS"].includes(String(batch.source_type))) {
     throw new HttpError(400, "Este archivo no corresponde a un respaldo complementario de Facto.");
   }
+  // Server-owned parser policy, never the caller's completeReport assertion.
+  if (asObject(batch.summary).preview_only === true
+    || asObject(batch.summary).source_format === "facto_generic_documents_v1") {
+    throw new HttpError(409, "Este listado general Facto es solo de previsualización. No se actualizarán saldos ni se cerrarán documentos ausentes.");
+  }
   if (batch.status === "imported") {
     return { imported: Number(batch.new_count || 0), existing: true, summary: asObject(batch.summary) };
   }
@@ -1812,6 +1821,10 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   // A retry needs the complete portfolio, including rows already applied before a network interruption.
   const importRows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batchId}&status=${checks ? "in.(new,imported,duplicate)" : collection ? "in.(new,imported)" : "eq.new"}&order=row_number.asc`);
   if (checks && (!importRows.length || importRows.length !== Number(batch.row_count))) throw new HttpError(409, "El respaldo no contiene todas las filas de cheques. Vuelve a cargar el archivo completo.");
+  // Defense in depth for a stale or altered batch summary.
+  if (collection && importRows.some((row) => asObject(row.normalized_data).source_format === "facto_generic_documents_v1")) {
+    throw new HttpError(409, "El archivo contiene un listado general Facto de solo previsualización. No se actualizarán registros.");
+  }
   const sourceDocuments = (await readSourceDocumentSummaries((path) => selectRows(rest, path), entityId))
     .filter((row) => row.source_type === "FACTO");
   const receivables = await selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entityId}`);
@@ -1968,6 +1981,7 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   const completeOutstandingPortfolio = String(batch.source_type) === "COLLECTIONS"
     && String(batch.import_profile) === "facto_unpaid_documents"
     && batchSummary.portfolio_complete === true
+    && batchSummary.allow_absent_closure !== false
     && invalid === 0
     && unmatched === 0;
   let portfolioSnapshot: JsonRecord | null = null;
@@ -2421,11 +2435,19 @@ async function confirmImport(rest: RestClient, profile: Profile, payload: JsonRe
   const batchId = requiredUuid(payload.batchId);
   const batch = (await selectRows(rest, `accounting_import_batches?select=*&id=eq.${batchId}&limit=1`))[0];
   if (!batch) throw new HttpError(404, "Importación no encontrada.");
+  if (["COLLECTIONS", "PAYMENTS", "CHECKS"].includes(String(batch.source_type))
+    || asObject(batch.summary).preview_only === true
+    || asObject(batch.summary).source_format === "facto_generic_documents_v1") {
+    throw new HttpError(409, "Este respaldo no es una cartola bancaria aplicable. Los listados generales Facto son solo de previsualización.");
+  }
   if (batch.status === "imported") return { imported: Number(batch.new_count || 0), existing: true };
   const entityId = String(batch.entity_id);
   if (Number(batch.error_count || 0) > 0) throw new HttpError(409, "La cartola tiene errores. Corrígelos antes de aplicar sus movimientos y saldo.");
   const completeRows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batchId}&order=row_number.asc`);
   if (!completeRows.length || completeRows.length !== Number(batch.row_count)) throw new HttpError(409, "La cartola no contiene todas sus filas. No se actualizarán movimientos ni saldos.");
+  if (completeRows.some((row) => asObject(row.normalized_data).source_format === "facto_generic_documents_v1")) {
+    throw new HttpError(409, "El respaldo contiene filas Facto de solo previsualización, no movimientos bancarios.");
+  }
   const rows = completeRows.filter(row => row.status === "new");
   const summary = asObject(batch.summary);
   const batchCurrency = String(summary.currency || "CLP").toUpperCase();
@@ -2433,12 +2455,15 @@ async function confirmImport(rest: RestClient, profile: Profile, payload: JsonRe
   if (batchCurrency !== "CLP" && requestedRate <= 0) {
     throw new HttpError(400, `Ingresa un tipo de cambio ${batchCurrency}/CLP válido para confirmar la cartola.`);
   }
-  const bankAccount = await bankAccountForBatch(rest, entityId, String(batch.source_type), String(summary.account_hint || ""), String(summary.currency || "CLP"));
+  const bankAccount = await bankAccountForBatch(rest, entityId, String(batch.source_type), String(summary.account_hint || ""), String(summary.currency || "CLP"), {
+    requireExisting: summary.requires_existing_account === true,
+    expectedId: summary.requires_existing_account === true ? requiredUuid(summary.bank_account_id) : undefined,
+  });
   const duplicateRowNumbers = await existingBankDuplicateRows(rest, entityId, bankAccount, rows.map((row) => ({
     ...asObject(row.normalized_data),
     row_number: row.row_number,
     errors: [],
-  })));
+  })), summary.requires_existing_account === true);
   const acceptedRows = rows.filter((row) => !duplicateRowNumbers.has(Math.trunc(numeric(row.row_number))));
   const duplicateImportRowIds = rows
     .filter((row) => duplicateRowNumbers.has(Math.trunc(numeric(row.row_number))))
@@ -4559,10 +4584,17 @@ async function applyFactoCurrentState(rest: RestClient, profile: Profile, payloa
     throw new HttpError(400, "El respaldo seleccionado no corresponde a documentos impagos Facto.");
   }
 
+  if (asObject(batch.summary).preview_only === true
+    || asObject(batch.summary).source_format === "facto_generic_documents_v1") {
+    throw new HttpError(409, "Este listado general Facto es solo de previsualización. No se aplicará a cartera ni al Libro Diario.");
+  }
+  const importRows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batch.id}&status=neq.invalid&order=row_number.asc`);
+  if (importRows.some((row) => asObject(row.normalized_data).source_format === "facto_generic_documents_v1")) {
+    throw new HttpError(409, "El respaldo contiene un listado general Facto de solo previsualización. No se aplicará al Libro Diario.");
+  }
   const createdOn = String(batch.created_at || "").slice(0, 10);
   const asOf = payload.asOf ? requiredDate(payload.asOf) : requiredDate(createdOn);
-  const [importRows, sourceDocuments, receivables, payables, accountRows, periods] = await Promise.all([
-    selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batch.id}&status=neq.invalid&order=row_number.asc`),
+  const [sourceDocuments, receivables, payables, accountRows, periods] = await Promise.all([
     selectAllRows(rest, `accounting_source_documents?select=*&entity_id=eq.${entityId}&source_type=eq.FACTO`),
     selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entityId}`),
     selectAllRows(rest, `accounting_payables?select=*&entity_id=eq.${entityId}`),
@@ -5133,14 +5165,23 @@ async function expectedBankAccount(rest: RestClient, entityId: string, instituti
   return await bankAccountForBatch(rest, entityId, source, "Pendiente cartola Facto", "CLP");
 }
 
-async function ensureBankAccount(rest: RestClient, entityId: string, preview: { profile: string; currency: string; account_hint: string }) {
+async function ensureBankAccount(rest: RestClient, entityId: string, preview: { profile: string; currency: string; account_hint: string; requires_existing_account?: boolean }) {
   const source = sourceType(preview.profile);
-  return await bankAccountForBatch(rest, entityId, source, preview.account_hint, preview.currency);
+  return await bankAccountForBatch(rest, entityId, source, preview.account_hint, preview.currency, {
+    requireExisting: preview.requires_existing_account === true,
+  });
 }
 
-async function bankAccountForBatch(rest: RestClient, entityId: string, source: string, accountHint: string, currency: string) {
+async function bankAccountForBatch(rest: RestClient, entityId: string, source: string, accountHint: string, currency: string, options: { requireExisting?: boolean; expectedId?: string } = {}) {
   const institution = source === "BANCO_ESTADO" ? "BancoEstado" : source === "MERCADO_PAGO" ? "Mercado Pago" : "Scotiabank";
-  const rows = await selectRows(rest, `accounting_bank_accounts?select=*&entity_id=eq.${entityId}&institution=eq.${encodeURIComponent(institution)}&account_number_masked=eq.${encodeURIComponent(accountHint)}&currency=eq.${currency}&active=eq.true&limit=1`);
+  const rows = await selectRows(rest, `accounting_bank_accounts?select=*&entity_id=eq.${entityId}&institution=eq.${encodeURIComponent(institution)}&account_number_masked=eq.${encodeURIComponent(accountHint)}&currency=eq.${currency}&active=eq.true&limit=${options.requireExisting ? 2 : 1}`);
+  if (options.requireExisting) {
+    if (source !== "SCOTIABANK" || !/^[0-9]{5,15}$/.test(accountHint) || !["CLP", "USD"].includes(currency)
+      || rows.length !== 1 || (options.expectedId && String(rows[0].id) !== options.expectedId)) {
+      throw new HttpError(409, "Número Línea requiere una cuenta Scotiabank existente, activa y exacta. No se creó ni modificó ninguna cuenta.");
+    }
+    return rows[0];
+  }
   if (rows[0]) return rows[0];
   const accountCode = source === "BANCO_ESTADO"
     ? "1.1.03"

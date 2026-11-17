@@ -57,7 +57,7 @@ function detectProfile(workbook: XLSX.WorkBook, requested?: string): FactoExcelP
   }
   const rows = workbook.SheetNames.flatMap((name) => sheetRows(workbook, 30, name));
   const header = rows.flat().map(normalizeText).join("|");
-  if (header.includes("impago") && header.includes("emisor receptor")) return "facto_unpaid_documents";
+  if (findGenericDocumentHeader(rows) >= 0 || (header.includes("impago") && header.includes("emisor receptor"))) return "facto_unpaid_documents";
   if (header.includes("numero cheque") || (header.includes("fecha cobro") && header.includes("rut emisor"))) return "facto_checks_banco_estado";
   if (header.includes("metodo de pago") && header.includes("valor")) return "facto_cash";
   throw new Error("No se reconoció esta planilla Facto. Selecciona el tipo de respaldo antes de previsualizar.");
@@ -68,7 +68,7 @@ function parseBalanceSheets(workbook: XLSX.WorkBook, profile: FactoExcelProfile)
   let offset = 0;
   for (const name of workbook.SheetNames) {
     const rows = sheetRows(workbook, undefined, name, true);
-    if (findHeader(rows, ["tipo documento", "numero", "emisor receptor", "total", "pagado", "impago"]) < 0) {
+    if (findBalanceHeader(rows) < 0) {
       if (rows.some((row) => row.some((cell) => documentDirection(String(cell || ""))))) {
         throw new Error(`La hoja ${name} contiene documentos sin un encabezado válido. No se omitirá esa información.`);
       }
@@ -94,27 +94,42 @@ function parseBalanceSheets(workbook: XLSX.WorkBook, profile: FactoExcelProfile)
   }
   const summary: Record<string, unknown> = { sheets: results.length };
   for (const result of results) {
-    for (const [key, value] of Object.entries(result.summary)) summary[key] = Number(summary[key] || 0) + Number(value || 0);
+    for (const [key, value] of Object.entries(result.summary)) {
+      if (typeof value === "number") summary[key] = Number(summary[key] || 0) + value;
+    }
   }
-  return { profile, source_type: "COLLECTIONS", rows, summary, warnings: results[0].warnings };
+  const generic = results.some((result) => result.summary.preview_only === true);
+  if (generic) Object.assign(summary, genericDocumentPreviewPolicy());
+  return { profile, source_type: "COLLECTIONS", rows, summary,
+    warnings: generic ? [...new Set(results.flatMap((result) => result.warnings))] : results[0].warnings };
+
 }
 
 function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExcelPreview {
-  const headerIndex = findHeader(rows, ["tipo documento", "numero", "emisor receptor", "total", "pagado", "impago"]);
+  const headerIndex = findBalanceHeader(rows);
   if (headerIndex < 0) throw new Error("No se encontró el encabezado de documentos pendientes Facto.");
-  let header = rows[headerIndex].map(normalizeText);
+  let sourceHeader = rows[headerIndex];
+  let header = sourceHeader.map(normalizeText);
+  let generic = findGenericDocumentHeader([sourceHeader]) === 0;
+  let includesGeneric = generic;
+  if (generic) assertUniqueGenericHeaders(header);
   const parsed: FactoExcelRow[] = [];
   for (let index = headerIndex + 1; index < rows.length; index += 1) {
-    if (findHeader([rows[index]], ["tipo documento", "numero", "emisor receptor", "total", "pagado", "impago"]) === 0) {
-      header = rows[index].map(normalizeText);
+    if (findBalanceHeader([rows[index]]) === 0) {
+      sourceHeader = rows[index];
+      header = sourceHeader.map(normalizeText);
+      generic = findGenericDocumentHeader([sourceHeader]) === 0;
+      includesGeneric ||= generic;
+      if (generic) assertUniqueGenericHeaders(header);
       continue;
     }
-    const raw = rowObject(header, rows[index]);
+    const sourceRaw = rowObject(header, rows[index]);
+    const raw = generic ? genericDocumentAliases(sourceRaw) : sourceRaw;
     const documentTypeLabel = textAt(raw, "tipo documento");
     const documentNumber = textAt(raw, "numero");
     const issuedOn = isoDate(raw.fecha);
     const total = money(raw.total);
-    if (!documentTypeLabel && !documentNumber && total === 0) continue;
+    if (!documentTypeLabel && !documentNumber && total === 0 && (!generic || !rows[index].some((cell) => String(cell ?? "").trim()))) continue;
     const paid = Math.max(0, money(raw.pagado));
     const reportedBalance = Math.max(0, money(raw.impago));
     const direction = documentDirection(documentTypeLabel);
@@ -126,6 +141,9 @@ function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExce
     if (direction === "purchase" && !normalizeText(documentTypeLabel).includes("extranjera") && !textAt(raw, "rut")) errors.push("RUT del proveedor faltante.");
     if (["total", "pagado", "impago"].some((key) => !validAmount(raw[key]))) errors.push("Monto faltante o inválido.");
     if (money(raw.pagado) < 0 || money(raw.impago) < 0) errors.push("Pagado e impago no pueden ser negativos.");
+    if (generic && ["total neto", "total impuestos"].some((key) => !validAmount(sourceRaw[key]))) {
+      errors.push("Monto neto o impuestos totales faltante o inválido.");
+    }
     if (!issuedOn) errors.push("Fecha inválida.");
     if (!direction) errors.push("No se reconoció si el documento es emitido o recibido.");
     if (total <= 0 && !normalizeText(documentTypeLabel).includes("nota de credito") && !isFactoDispatchGuide(documentType)) errors.push("Total inválido.");
@@ -145,9 +163,17 @@ function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExce
         counterpart_name: textAt(raw, "emisor receptor"),
         counterpart_tax_id: normalizeTaxId(textAt(raw, "rut")),
         net_clp: money(raw.neto),
-        exempt_clp: money(raw.exento),
-        tax_clp: money(raw.iva),
-        other_taxes_clp: money(raw["otros impuestos"]),
+        exempt_clp: generic ? null : money(raw.exento),
+        tax_clp: generic ? null : money(raw.iva),
+        other_taxes_clp: generic ? null : money(raw["otros impuestos"]),
+        ...(generic ? {
+          source_format: "facto_generic_documents_v1",
+          taxes_total_clp: validAmount(sourceRaw["total impuestos"]) ? money(sourceRaw["total impuestos"]) : null,
+          tax_breakdown_status: "aggregate_only",
+          // Keep the original labels and every cell. Payment details are evidence,
+          // not bank reconciliation or individual payment events.
+          source_record: { headers: [...sourceHeader], values: [...rows[index]] },
+        } : {}),
         total_clp: total,
         reported_paid_clp: paid,
         reported_balance_clp: reportedBalance,
@@ -157,7 +183,7 @@ function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExce
         city: textAt(raw, "ciudad"),
         source_status: textAt(raw, "estado op documento"),
       },
-      raw,
+      raw: sourceRaw,
     });
   }
   return {
@@ -168,8 +194,13 @@ function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExce
       "Los saldos se registran como informados por Facto; la cartola bancaria confirmará los pagos.",
       "Las notas de crédito permanecen como evidencia documental y nunca se convierten en una cuenta por cobrar o pagar positiva.",
       "Las guías de despacho se conservan solo como respaldo informativo; la deuda corresponde a la factura relacionada.",
+      ...(includesGeneric ? [
+        "Listado general de documentos: solo previsualización. No acredita una cartera completa ni permite cerrar documentos ausentes.",
+        "Total Impuestos es un agregado: IVA, exentos y otros impuestos permanecen sin desglose.",
+      ] : []),
     ],
     summary: {
+      ...(includesGeneric ? genericDocumentPreviewPolicy() : {}),
       total_clp: sum(parsed, "total_clp"),
       reported_paid_clp: sum(parsed, "reported_paid_clp"),
       reported_balance_clp: sum(parsed, "reported_balance_clp"),
@@ -180,6 +211,52 @@ function parseBalances(rows: unknown[][], profile: FactoExcelProfile): FactoExce
       adjustment_documents: parsed.filter((row) => row.data.balance_kind === "adjustment").length,
       informational_documents: parsed.filter((row) => row.data.balance_kind === "informational").length,
     },
+  };
+}
+
+// This signature is deliberately exact after accent/punctuation normalization.
+// It cannot confuse Total Documento, Total Neto and Total Impuestos.
+function findGenericDocumentHeader(rows: unknown[][]) {
+  const required = ["documento", "fecha doc", "folio documento", "razon social", "rut",
+    "total neto", "total impuestos", "total documento", "pagado", "impago"];
+  return rows.findIndex((row) => {
+    const normalized = row.map(normalizeText);
+    return required.every((name) => normalized.includes(name));
+  });
+}
+
+function findBalanceHeader(rows: unknown[][]) {
+  return rows.findIndex((row) => findGenericDocumentHeader([row]) === 0
+    || findHeader([row], ["tipo documento", "numero", "emisor receptor", "total", "pagado", "impago"]) === 0);
+}
+
+function assertUniqueGenericHeaders(header: string[]) {
+  const labels = header.filter(Boolean);
+  if (new Set(labels).size !== labels.length) {
+    throw new Error("El listado general Facto contiene encabezados repetidos. No se adivinará qué columna usar.");
+  }
+}
+
+function genericDocumentAliases(raw: Record<string, unknown>): Record<string, unknown> {
+  return { ...raw,
+    "tipo documento": raw.documento,
+    "numero": raw["folio documento"],
+    "emisor receptor": raw["razon social"],
+    "fecha": raw["fecha doc"],
+    "total": raw["total documento"],
+    "neto": raw["total neto"],
+    "nombre vendedor": raw.vendedor,
+  };
+}
+
+function genericDocumentPreviewPolicy() {
+  return {
+    source_format: "facto_generic_documents_v1",
+    preview_only: true,
+    portfolio_complete: false,
+    receivables_complete: false,
+    payables_complete: false,
+    allow_absent_closure: false,
   };
 }
 

@@ -1,4 +1,5 @@
 import * as XLSX from "npm:xlsx@0.18.5";
+import { scotiabankIdentity } from "./scotiabank-identity.ts";
 import {
   bancoEstadoStatementRange,
   bankIsoDate,
@@ -28,6 +29,7 @@ export type BankPreview = {
   profile: "scotiabank" | "banco_estado" | "mercado_pago";
   currency: string;
   account_hint: string;
+  requires_existing_account?: boolean;
   rows: NormalizedBankRow[];
   warnings: string[];
 };
@@ -112,16 +114,13 @@ function parseScotiabank(workbook: XLSX.WorkBook): BankPreview {
   ]);
   if (headerIndex < 0) throw new Error("No se encontró el encabezado de movimientos de Scotiabank.");
   const header = rows[headerIndex].map(normalizeText);
-  const preamble = rows.slice(0, headerIndex).flat().map((value) => String(value || "")).join(" ");
-  const currency = /\bUSD\b|DOLAR/i.test(preamble) ? "USD" : "CLP";
-  const accountMatch = preamble.match(/(?:cuenta|account)\D{0,15}([\d-]{5,})/i);
-  const accountHint = findLabeledValue(workbook, ["numero cuenta", "n cuenta", "cuenta"])
-    || accountMatch?.[1]
-    || `Scotiabank ${currency}`;
+  const identity = scotiabankIdentity(rows, headerIndex);
+  const { currency, account_hint: accountHint } = identity;
   return {
     profile: "scotiabank",
     currency,
     account_hint: accountHint,
+    requires_existing_account: identity.requires_existing_account,
     warnings: [],
     rows: parseRows(rows, headerIndex, {
       date: columnIndexAny(header, ["fecha", "fecha movimiento", "fecha transaccion"]),
