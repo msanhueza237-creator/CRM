@@ -40,10 +40,13 @@
 .overview-chart-title h3,.overview-results h3 { font-size: 14px; }
 .overview-chart-legend { display: flex; flex-wrap: wrap; gap: 8px 14px; padding: 0; margin: 0; list-style: none; font-size: 11px; color: #597277; }
 .overview-chart-legend li { display: flex; align-items: center; gap: 6px; }
-.overview-chart-title i { width: 9px; height: 9px; flex-shrink: 0; display: inline-block; }
+.overview-chart-legend i { width: 9px; height: 9px; flex-shrink: 0; display: inline-block; }
 .legend-sales,.overview-bars .sales { background: #138c96; }.legend-costs,.overview-bars .costs { background: #d78672; }
 .legend-purchases-domestic,.overview-bars .purchases-domestic { background: #7b70a8; }
 .legend-purchases-international,.overview-bars .purchases-international { background: #627b36; }
+.legend-purchases-pending,.overview-bars .purchases-pending { background: repeating-linear-gradient(135deg, #a76f16 0 3px, #f7dfa8 3px 6px); }
+.overview-pending-purchases { border-top: 2px solid #a76f16; margin-top: 18px; padding-top: 8px; }
+.overview-pending-purchases p { color: #586c70; font-size: 12px; margin: 8px 0 0; }
 .legend-purchases-unsplit,.overview-bars .purchases.unsplit { background: #829497; }
 .overview-bars-scroll { overflow-x: auto; padding: 4px; margin-inline: -4px; }
 .overview-bars { display: flex; gap: 4px; height: 220px; margin: 20px 0 12px; border-bottom: 1px solid #cbdadc; background: repeating-linear-gradient(to top,transparent 0,transparent 49px,#e2eaeb 49px,#e2eaeb 50px); }

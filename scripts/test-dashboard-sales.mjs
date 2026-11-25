@@ -4,7 +4,7 @@ import { test } from "node:test";
 import ts from "typescript";
 import { accountingToday, dashboardDocumentSales, dashboardSalesEvidence, dashboardSalesPeriodBridge } from "../supabase/functions/accounting-center/dashboard-sales.ts";
 import { dashboardSalesComparison, previousSalesCutoff } from "../supabase/functions/accounting-center/dashboard-sales-comparison.ts";
-import { dashboardPurchaseEvidence, dashboardDocumentTotals } from "../supabase/functions/accounting-center/dashboard-purchases.ts";
+import { dashboardPurchaseEvidence, dashboardDocumentTotals, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals } from "../supabase/functions/accounting-center/dashboard-purchases.ts";
 import { isPostableFactoDocument } from "../supabase/functions/accounting-center/facto-document-policy.ts";
 import { confirmedCostSourceIds } from "../supabase/functions/accounting-center/facto-cost-evidence.ts";
 import { creditNoteCostReview, creditNoteCostPeriod } from "../supabase/functions/accounting-center/credit-note-costs.ts";
@@ -34,8 +34,8 @@ async function build(documents, lines, { failLedger = false, asOf = "2026-09-09"
     }
     throw new Error(`Unexpected query: ${path}`);
   };
-  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", `${javascript}\nreturn buildDashboardAnalytics;`)(
-    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability);
+  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", "dashboardPendingInternationalEvidence", "dashboardPendingPurchaseTotals", `${javascript}\nreturn buildDashboardAnalytics;`)(
+    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals);
   return run({}, "entity", asOf, documents, accounts, includeDetails);
 }
 
@@ -383,4 +383,58 @@ test("All June foreign invoices are counted, without inventory receipt or duplic
   assert.equal(result.monthly[5].purchasesInternational, 56620788);
   assert.equal(result.monthly[5].purchasesNet, 62154250);
   assert.equal(result.purchaseDocuments.length, 4);
+});
+
+function pendingForeign(id, net, extra = {}) {
+  const issuedOn = "2026-11-22", total = net * 1.19;
+  return { id, entity_id: "entity", source_type: "FACTO", external_id: id, folio: id, issued_on: issuedOn,
+    counterpart_tax_id: "FOREIGN-123", counterpart_name: "Proveedor extranjero", currency: "CLP", exchange_rate: 1,
+    net_amount: net, exempt_amount: 0, tax_amount: net * .19, total_amount: total, total_clp: total,
+    document_type: "purchase_document", status: "pending", data_quality: "pending",
+    raw_payload: { header: { document_id: id, folio: id, document_type_id: 57, received_issued_flag: 0, document_status: 1,
+      issuer_tax_id_code: "FOREIGN-123", issuer_name: "Proveedor extranjero", issued_on: issuedOn, currency: "CLP",
+      net_amount: net, exempt_amount: 0, taxes_amount: net * .19, total_amount: total } }, ...extra };
+}
+
+test("Pending foreign invoices appear separately, with exact net totals and no accounting changes", async () => {
+  const invoices = [pendingForeign("4", 10671602), pendingForeign("5", 57710771), pendingForeign("6", 8237930)];
+  const before = JSON.stringify(invoices);
+  const approved = { ...pendingForeign("1", 1000), status: "validated", data_quality: "validated" };
+  const base = await build([approved], [], { asOf: "2026-11-25" });
+  const result = await build([approved, ...invoices], [], { asOf: "2026-11-25", failLedger: true });
+  assert.equal(result.available, true);
+  assert.equal(result.current.purchasesInternationalPending, 76620303);
+  assert.equal(result.current.purchasesInternationalPendingDocuments, 3);
+  assert.equal(result.monthly[10].purchasesInternationalPending, 76620303);
+  assert.equal(result.monthly[9].purchasesInternationalPending, 0);
+  for (const key of ["purchasesInternational", "purchasesDomestic", "purchasesNet", "sales", "costs", "expenses", "operatingProfit"])
+    assert.equal(result.current[key], base.current[key], key);
+  assert.equal(result.purchaseDocuments.length, 1);
+  assert.equal(JSON.stringify(invoices), before, "Read-only evidence must not promote statuses");
+  const rows = dashboardDetailRows(result, "international-pending", "2026-11-01", "2026-11-25");
+  assert.equal(rows.length, 3);
+  assert.equal(rows.reduce((sum, row) => sum + row.amount, 0), 76620303);
+  assert.match(rows[0].status, /Pendiente de revisión/);
+  assert.equal(dashboardDetailRows(result, "international-pending", "2026-10-01", "2026-10-31").length, 0);
+  assert.equal(dashboardDetailRows({ ...result, pendingInternationalPurchaseDocuments: undefined }, "international-pending", "2026-11-01", "2026-11-25"), null);
+});
+
+test("Pending evidence excludes invalid states, currencies, dates, differences and duplicate identities", () => {
+  const original = pendingForeign("4", 10671602);
+  const select = rows => dashboardPendingInternationalEvidence(rows, "2026-11-25");
+  assert.equal(select([original, { ...original, id: "duplicate" }]).length, 1);
+  assert.equal(select([original, { ...original, id: "reviewed", status: "validated", data_quality: "validated" }]).length, 0);
+  for (const extra of [{ status: "voided" }, { status: "posted" }, { data_quality: "inconsistent" }, { currency: "UNK" },
+    { exchange_rate: 0 }, { total_clp: 1 }, { net_amount: -1 }, { external_id: "other" }, { issued_on: "2026-11-26" },
+    { issued_on: "2026-02-30" }, { counterpart_tax_id: "" }, { source_type: "COMERCIO_EXTERIOR" }])
+    assert.equal(select([{ ...original, ...extra }]).length, 0, JSON.stringify(extra));
+  for (const header of [{ taxbureau_validation_status: 5 }, { received_issued_flag: 1 }, { document_type_id: 61 }, { document_status: 0 }])
+    assert.equal(select([{ ...original, raw_payload: { header: { ...original.raw_payload.header, ...header } } }]).length, 0);
+  assert.equal(select([original, pendingForeign("4", 100)]).length, 0, "Conflicting duplicate totals stay out");
+  const usd = pendingForeign("usd", 100);
+  Object.assign(usd, { currency: "USD", exchange_rate: 900, total_clp: 107100 });
+  Object.assign(usd.raw_payload.header, { currency: "USD", exchange_rate: 900 });
+  assert.equal(select([usd])[0].netClp, 90000);
+  delete usd.raw_payload.header.exchange_rate;
+  assert.equal(select([usd]).length, 0);
 });

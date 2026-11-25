@@ -18,7 +18,7 @@ import { identifyPayrollEmployee, protectedPayrollClassification } from "./payro
 import { buildAccountingAgentReport, hasAccountingTaskLease } from "./agent-report.ts";
 import { accountingToday, dashboardSalesEvidence, dashboardSalesPeriodBridge } from "./dashboard-sales.ts";
 import { dashboardSalesComparison, previousSalesCutoff } from "./dashboard-sales-comparison.ts";
-import { dashboardPurchaseEvidence, dashboardDocumentTotals } from "./dashboard-purchases.ts";
+import { dashboardPurchaseEvidence, dashboardDocumentTotals, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals } from "./dashboard-purchases.ts";
 import { factoHeader, factoIdentity, factoReferenceLabel, factoPostingDate, isPostableFactoDocument, assertFactoDocumentNotRejected } from "./facto-document-policy.ts";
 import { readSourceDocumentSummaries } from "./source-document-read-model.ts";
 import { normalizeFactoDocument } from "./facto-document-normalization.ts";
@@ -733,9 +733,10 @@ async function buildDashboardAnalytics(
   const salesAdjustments = recognizedSalesDocuments.filter(source => source.creditNote && source.posted && source.recognizedOn !== source.issuedOn);
   if (salesAdjustments.length) warnings.push(`${salesAdjustments.length} notas de crédito se contabilizaron en una fecha distinta de su emisión. Revisa el detalle de regularizaciones; las fechas originales se conservan.`);
   const purchaseDocuments = dashboardPurchaseEvidence(financialDocuments, asOf).filter(source => source.issuedOn >= yearStart);
+  const pendingInternationalPurchaseDocuments = dashboardPendingInternationalEvidence(financialDocuments, asOf).filter(source => source.issuedOn >= yearStart);
   const unvalidatedPurchases = financialDocuments.filter(source => String(source.document_type).startsWith("purchase_")
     && String(source.issued_on) >= yearStart && !isPostableFactoDocument(source)).length;
-  if (unvalidatedPurchases) warnings.push(`${unvalidatedPurchases} documentos de compra tienen importes, identidad o validación pendientes y no se incluyen en el gráfico de compras.`);
+  if (unvalidatedPurchases) warnings.push(`${unvalidatedPurchases} documentos de compra tienen importes, identidad o validación pendientes y no se incluyen en las compras validadas. Las facturas extranjeras pendientes con evidencia consistente se muestran por separado.`);
   const pendingSales = currentSalesDocuments.filter(source => !source.posted);
   const salesLedger = new Map([...monthTotals].map(([period, total]) => [period, total.sales]));
   // Supplement by document identity, not by a zero annual/monthly balance.
@@ -755,6 +756,7 @@ async function buildDashboardAnalytics(
     ...month,
     ...finalizeDashboardTotals(monthTotals.get(month.period) || emptyDashboardTotals()),
     ...dashboardDocumentTotals(purchaseDocuments.filter(row => row.issuedOn.slice(0, 7) === month.period), recognizedSalesDocuments.filter(row => row.recognizedOn.slice(0, 7) === month.period)),
+    ...dashboardPendingPurchaseTotals(pendingInternationalPurchaseDocuments.filter(row => row.issuedOn.slice(0, 7) === month.period)),
     salesLedger: salesLedger.get(month.period) || 0,
     salesPending: pendingSales.filter(document => document.issuedOn.slice(0, 7) === month.period).reduce((sum, document) => sum + document.netClp, 0),
     salesPendingDocuments: pendingSales.filter(document => document.issuedOn.slice(0, 7) === month.period).length,
@@ -779,12 +781,13 @@ async function buildDashboardAnalytics(
   if (missingSalesCost > 0) warnings.push("La sincronizacion API de documentos no incluye el Libro Diario. Los costos pendientes en el CRM no equivalen a costo cero en Facto.");
   if (current.sales > 0 && current.costs <= 0) warnings.push("Hay ventas registradas, pero todavía no existe costo de ventas contabilizado para el período.");
 
-  const available = relevantLedgerLines > 0 || currentSalesDocuments.length > 0;
+  const hasPurchaseEvidence = purchaseDocuments.length > 0 || pendingInternationalPurchaseDocuments.length > 0;
+  const available = relevantLedgerLines > 0 || currentSalesDocuments.length > 0 || hasPurchaseEvidence;
   const basis = usedDocumentarySales
     ? (relevantLedgerLines > 0 ? "mixed" : "documentary")
     : relevantLedgerLines > 0
     ? "ledger"
-    : "unavailable";
+    : hasPurchaseEvidence ? "documentary" : "unavailable";
   if (!available && !ledgerReadFailed) warnings.push("No se encontraron asientos ni documentos de venta validados para el período.");
 
   return {
@@ -809,12 +812,14 @@ async function buildDashboardAnalytics(
     monthly,
     salesComparison: dashboardSalesComparison(salesEvidence, asOf),
     purchaseDocuments,
+    pendingInternationalPurchaseDocuments,
     salesAdjustments,
     creditCostReview,
     current: { ...current,
       ...creditCostTotals,
       ...dashboardSalesPeriodBridge(salesEvidence, yearStart, asOf, current.sales, exactCostSourceIds),
       ...dashboardDocumentTotals(purchaseDocuments, recognizedSalesDocuments),
+      ...dashboardPendingPurchaseTotals(pendingInternationalPurchaseDocuments),
       salesLedger: monthly.reduce((sum, month) => sum + month.salesLedger, 0),
       salesPending: pendingSales.reduce((sum, document) => sum + document.netClp, 0),
       salesPendingDocuments: pendingSales.length,

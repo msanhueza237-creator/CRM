@@ -1,4 +1,5 @@
 import { Link, useSearchParams } from "react-router-dom";
+import { useEffect, useRef } from "react";
 import { ArrowUpRight, ArrowRight, Bot, CircleDollarSign, Landmark, Ship, Palette, RefreshCw, UsersRound, AlertTriangle, PackageSearch, FileCheck2, Sparkles, BarChart3, ShoppingCart, ChevronDown } from "lucide-react";
 import type { AccountingDashboardTotals } from "../../types/accounting";
 import { useAuth } from "../auth/AuthContext";
@@ -61,7 +62,17 @@ export function DashboardPage() {
   });
   const counts = data.counts;
   const available = f ? Number(f.summary.bank_clp) + Number(f.summary.bank_usd_clp) : null;
-  const chartMax = Math.max(1, ...(analytics?.monthly.flatMap(m => [m.sales, m.costs + m.expenses, purchaseAmounts(m).height]) || []));
+  const hasPendingPurchases = analytics?.monthly.some(m => (m.purchasesInternationalPendingDocuments || 0) > 0);
+  const chartMax = Math.max(1, ...(analytics?.monthly.flatMap(m => [m.sales, m.costs + m.expenses, purchaseAmounts(m).height, m.purchasesInternationalPending || 0]) || []));
+  const chartScroll = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const container = chartScroll.current;
+    const bar = container?.querySelector<HTMLElement>('button[aria-pressed="true"]');
+    if (!container || !bar) return;
+    const bounds = container.getBoundingClientRect(), target = bar.getBoundingClientRect();
+    if (target.left < bounds.left) container.scrollLeft -= bounds.left - target.left;
+    else if (target.right > bounds.right) container.scrollLeft += target.right - bounds.right;
+  }, [selected?.period, analytics?.monthly.length, hasPendingPurchases]);
   const maxStage = Math.max(1, ...stages.map(stage => counts[stage] || 0));
 
   return <main className="overview-page">
@@ -94,10 +105,11 @@ export function DashboardPage() {
       <div className="overview-heading"><div><h2>Rendimiento financiero</h2><p>{analytics ? `${date(selected?.from || analytics.from)} al ${date(selected?.to || analytics.to)} · CLP` : "Información financiera no disponible"}</p></div><label className="overview-period">Período<select aria-label="Período financiero" value={selected ? period : "year"} onChange={event => setPeriod(event.target.value)}><option value="year">{analytics?.year || new Date().getFullYear()} acumulado</option>{analytics?.monthly.map(month => <option key={month.period} value={month.period}>{month.label} {analytics.year}</option>)}</select></label></div>
       <div className="overview-performance">
         <div className="overview-chart"><div className="overview-chart-title"><h3>Ventas, costos y compras por mes</h3><ul className="overview-chart-legend" aria-label="Leyenda del gráfico"><li><i className="legend-sales" /> Ventas netas</li><li><i className="legend-costs" /> Costos + gastos</li><li><i className="legend-purchases-domestic" /> Compras nacionales netas</li><li><i className="legend-purchases-international" /> Compras internacionales (mercadería)</li>{hasUnsplitPurchases && <li><i className="legend-purchases-unsplit" /> Compras sin desglose</li>}</ul></div>
-          {analytics?.monthly.length ? <div className="overview-bars-scroll"><div className="overview-bars" aria-label="Comparación mensual de ventas, costos y compras registrados" style={{ minWidth: `${analytics.monthly.length * 36}px` }}>
+          {hasPendingPurchases && <ul className="overview-chart-legend" aria-label="Compras pendientes"><li><i className="legend-purchases-pending" /> Compras internacionales pendientes de revisión</li></ul>}
+          {analytics?.monthly.length ? <div className="overview-bars-scroll" ref={chartScroll}><div className="overview-bars" aria-label="Comparación mensual de ventas, costos y compras registrados" style={{ minWidth: `${analytics.monthly.length * (hasPendingPurchases ? 46 : 36)}px` }}>
             {analytics.monthly.map(month => {
               const amounts = purchaseAmounts(month);
-              const description = `${month.label}: ventas netas ${money(month.sales)}, costos y gastos ${money(month.costs + month.expenses)}, compras netas ${money(amounts.net)} (nacionales netas ${money(amounts.domestic)}, internacionales solo mercadería ${money(amounts.international)}). Notas de crédito de venta ${deduction(month.salesCreditNotes)}, de compra ${deduction(month.purchaseCreditNotes)}; ya descontadas`;
+              const description = `${month.label}: ventas netas ${money(month.sales)}, costos y gastos ${money(month.costs + month.expenses)}, compras netas ${money(amounts.net)} (nacionales netas ${money(amounts.domestic)}, internacionales solo mercadería ${money(amounts.international)}). Notas de crédito de venta ${deduction(month.salesCreditNotes)}, de compra ${deduction(month.purchaseCreditNotes)}; ya descontadas${hasPendingPurchases ? `. Compras internacionales pendientes de revisión ${money(month.purchasesInternationalPending)}; excluidas de compras validadas y resultados` : ""}`;
               return <button type="button" key={month.period} className={selected?.period === month.period ? "selected" : ""} aria-pressed={selected?.period === month.period} aria-label={`${description}. Seleccionar mes`} title={description} onClick={() => setPeriod(month.period)}>
                 <span className="overview-bar-group" aria-hidden="true">
                   <i className="sales" style={{ height: `${Math.max(0, month.sales) / chartMax * 100}%`, minHeight: month.sales > 0 ? 2 : 0 }} />
@@ -105,6 +117,7 @@ export function DashboardPage() {
                   <span className={`purchases${!amounts.hasBreakdown ? amounts.net == null ? " unavailable" : " unsplit" : ""}`} style={{ height: `${amounts.height / chartMax * 100}%`, minHeight: amounts.height > 0 ? 2 : 0 }}>
                     {amounts.hasBreakdown && <><i className="purchases-domestic" style={{ height: `${Math.max(0, amounts.domestic!) / (amounts.height || 1) * 100}%` }} /><i className="purchases-international" style={{ height: `${Math.max(0, amounts.international!) / (amounts.height || 1) * 100}%` }} /></>}
                   </span>
+                  {hasPendingPurchases && <i className="purchases-pending" style={{ height: `${Math.max(0, month.purchasesInternationalPending || 0) / chartMax * 100}%`, minHeight: (month.purchasesInternationalPending || 0) > 0 ? 2 : 0 }} />}
                 </span><span>{month.label}</span>
               </button>;
             })}
@@ -112,6 +125,11 @@ export function DashboardPage() {
           {analytics?.monthly.some(m => m.sales < 0 || m.costs + m.expenses < 0 || (m.purchasesDomestic ?? 0) < 0 || (m.purchasesInternational ?? 0) < 0 || (m.purchasesNet ?? 0) < 0) && <p className="overview-data-note">Hay ajustes negativos; consulta sus importes en el detalle del período.</p>}
           {analytics?.monthly.some(m => purchaseAmounts(m).net == null) && <p className="overview-data-note">Compras no disponibles en algunos meses; no equivalen a cero.</p>}
           <Link className="overview-chart-link" to={reportTo}>Estado de resultados del período <ArrowUpRight size={16} /></Link>
+          {hasPendingPurchases && <div className="overview-pending-purchases" aria-label="Compras internacionales pendientes de revisión">
+            <Result to={detailTo("international-pending")} label="Compras internacionales pendientes de revisión" value={money(result?.purchasesInternationalPending)} detail={`${periodLabel} · ${number(result?.purchasesInternationalPendingDocuments)} facturas · netos CLP`} />
+            <p>No incluidas en compras validadas ni en resultados contables.</p>
+            <Link className="overview-chart-link" to={detailTo("international-pending")}>Ver facturas pendientes <ArrowUpRight size={16} /></Link>
+          </div>}
         </div>
         <div className="overview-results"><h3>{periodLabel}</h3>
           {hasSalesBridge && <div className="overview-period-sales" aria-label="Ventas emitidas y ajustes contables">

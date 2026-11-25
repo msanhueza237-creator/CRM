@@ -21,6 +21,7 @@ export const dashboardMetrics = {
   purchases: "Compras netas",
   domestic: "Compras nacionales",
   international: "Compras internacionales",
+  "international-pending": "Compras internacionales pendientes de revisión",
   "purchase-credit": "Notas de credito de compra",
 } as const;
 export type DashboardMetric = keyof typeof dashboardMetrics;
@@ -41,6 +42,12 @@ export type DetailRow = { key: string; sourceId?: string; date: string; issuedOn
 // never from a text search or the presence of an unrelated payment/cost entry.
 export function dashboardDetailRows(analytics: AccountingDashboardAnalytics, metric: DashboardMetric, from: string, to: string): DetailRow[] | null {
   const detail = analytics.detail;
+  if (metric === "international-pending") return !analytics.pendingInternationalPurchaseDocuments || from > to ? null
+    : analytics.pendingInternationalPurchaseDocuments.filter(row => row.issuedOn >= from && row.issuedOn <= to).map(row => ({
+      key: `pending-purchase:${row.id}`, sourceId: row.id, date: row.issuedOn, issuedOn: row.issuedOn,
+      label: `Factura extranjera ${row.folio}`, counterpart: row.counterpart,
+      status: "Pendiente de revisión; excluida de compras validadas y resultados", amount: row.netClp,
+    }));
   if (metric === "credit-prior-invoices") return !detail?.ledgerAvailable || !analytics.creditCostReview || from > to ? null
     : analytics.creditCostReview.filter(row => row.recognizedOn >= from && row.recognizedOn <= to && row.invoiceIssuedOn && row.invoiceIssuedOn < from).map(row => ({
       key: `credit-prior:${row.id}`, sourceId: row.id, date: row.recognizedOn, issuedOn: row.issuedOn,

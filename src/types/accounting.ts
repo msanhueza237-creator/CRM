@@ -449,6 +449,9 @@ export interface AccountingDashboardTotals {
   purchasesDomestic?: number;
   // Merchandise only; landed costs invoiced domestically are already in purchasesDomestic.
   purchasesInternational?: number;
+  // Separate pending evidence, excluded from purchasesNet and financial results.
+  purchasesInternationalPending?: number;
+  purchasesInternationalPendingDocuments?: number;
   purchasesNet?: number;
   // Informational magnitudes, already deducted from sales and purchasesNet respectively.
   salesCreditNotes?: number;
@@ -498,6 +501,9 @@ export interface AccountingDashboardAnalytics {
     kind: "domestic" | "international";
     counterpart: string;
     sourceType?: string;
+  }>;
+  pendingInternationalPurchaseDocuments?: Array<{
+    id: string; folio: string; issuedOn: string; netClp: number; counterpart: string;
   }>;
   current: AccountingDashboardTotals;
   previousYear: AccountingDashboardTotals;

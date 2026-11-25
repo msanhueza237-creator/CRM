@@ -104,10 +104,13 @@ try {
       if (u.origin !== origin) return u.origin === new URL(base).origin ? route.continue() : route.abort();
       const headers = { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*", "Access-Control-Expose-Headers": "Content-Range", "Content-Range": "0-9/10" };
       if (route.request().method() === "OPTIONS") return route.fulfill({ status: 204, headers });
+      if (u.pathname.includes("/market-study/") || u.pathname.endsWith("/customer-profitability"))
+        return route.fulfill({ status: 503, headers, body: '{"error":"Widget fuera de esta prueba"}' });
       if (u.pathname.includes("/accounting-center/") && !["GET", "HEAD"].includes(route.request().method())) financeWrites.push(u.pathname);
       let body = [];
       if (u.pathname.includes("/profiles")) body = { id: user.id, role, full_name: "Prueba", active: true };
       if (u.pathname.includes("/auth/v1/user")) body = user;
+      if (u.pathname.endsWith("/whatsapp-inbox")) body = { summary: { conversations: 0, unreadMessages: 0, unreadConversations: 0, newContacts: 0 }, conversations: [], total: 0, offset: 0, limit: 30 };
       if (u.pathname.endsWith("/crm-copilot/inventory")) {
         inventoryReads.push(u);
         assert.equal(route.request().method(), "GET");
@@ -125,6 +128,12 @@ try {
         if (failed) return route.fulfill({ status: 503, headers, body: '{"error":"Unavailable"}' });
         body = { summary: { ...summary, receivables_suppressed: suppressed }, dashboard: { available: true, year: 2026, from: "2026-01-01", to: "2026-09-09", basis: "mixed", warnings: [], current: fixtureTotals({ ...totals, salesLedger: totals.sales - 149421, salesPending: 149421, salesPendingDocuments: 1 }), monthly: monthly.map(fixtureTotals), purchaseDocuments: fixtureMode === "legacy" ? undefined : fixtureMode === "empty" ? [] : purchaseDocuments, latestSales: [{ id: "1557", folio: "1557", issuedOn: "2026-09-08", netClp: 149421, posted: false }], costCoverage: { salesWithExactCost: 112, totalSalesDocuments: 163 } }, factoFreshness: { stale: false } };
         if (fixtureMode === "complete") body.dashboard.salesAdjustments = [{ id: "nc72", folio: "72", issuedOn: "2026-01-20", recognizedOn: "2026-09-09", netClp: -310640 }];
+        if (fixtureMode === "pending-imports") {
+          body.dashboard.to = "2026-11-25";
+          Object.assign(body.dashboard.current, { purchasesInternationalPending: 76620303, purchasesInternationalPendingDocuments: 3 });
+          body.dashboard.monthly.forEach(month => Object.assign(month, { purchasesInternationalPending: month.period === "2026-11" ? 76620303 : 0, purchasesInternationalPendingDocuments: month.period === "2026-11" ? 3 : 0 }));
+          body.dashboard.monthly[10].to = "2026-11-25";
+        }
         if (fixtureMode !== "legacy") body.dashboard.salesComparison = comparison;
         if (marginOverride) Object.assign(body.dashboard.current, marginOverride);
         if (fixtureMode === "september-adjustments") {
@@ -141,7 +150,7 @@ try {
       return route.fulfill({ status: 200, headers, body: JSON.stringify(body) });
     });
     const page = await context.newPage();
-    const errors = []; page.on("pageerror", e => errors.push(e.message));
+    const errors = []; page.on("pageerror", e => { errors.push(e.message); console.error("Fixture page error:", e.message); });
     for (const width of role === "administrador" ? [1440, 1280, 768, 390, 360, 320] : [390]) {
       await page.setViewportSize({ width, height: 950 });
       await page.goto(`${base}/dashboard`);
@@ -276,6 +285,34 @@ try {
     if (role === "vendedor") { assert.equal(financeRequests, 0); assert.equal(tradeRequests, 0); assert.equal(await page.locator(".overview-kpis").count(), 0); assert.equal(await page.locator(".overview-purchases").count(), 0); }
     if (role === "finanzas") assert.equal(tradeRequests, 0);
     if (role === "administrador") {
+      fixtureMode = "pending-imports";
+      for (const width of [1440, 390, 320]) {
+        await page.setViewportSize({ width, height: 950 });
+        await page.getByRole("button", { name: "Actualizar panorama" }).click();
+        await page.waitForFunction(() => !document.querySelector('[aria-label="Actualizar panorama"]')?.disabled);
+        await page.getByRole("combobox", { name: "Período financiero" }).selectOption("year");
+        const pending = page.locator(".overview-pending-purchases");
+        assert.match(await pending.innerText(), /76\.620\.303/);
+        assert.match(await pending.innerText(), /3 facturas/);
+        assert.match(await pending.innerText(), /No incluidas en compras validadas/);
+        await assertValue(page, "Compras netas", totals.purchasesNet, ".overview-purchases");
+        assert.equal(await page.locator(".overview-result-total strong").innerText(), clp(totals.operatingProfit));
+        await assertDetailLink(pending.locator(".overview-chart-link"), "2026-01-01", "2026-11-25", "international-pending");
+        await page.getByRole("combobox", { name: "Período financiero" }).selectOption("2026-11");
+        await assertDetailLink(pending.locator(".overview-chart-link"), "2026-11-01", "2026-11-25", "international-pending");
+        const bar = page.locator(".overview-bars button").nth(10);
+        assert.match(await bar.getAttribute("aria-label"), /pendientes de revisión.*76\.620\.303/);
+        assert.ok(await bar.locator(".purchases-pending").evaluate(el => el.getBoundingClientRect().height > 170));
+        assert.ok(await bar.evaluate(el => {
+          const bounds = el.closest(".overview-bars-scroll").getBoundingClientRect(), rect = el.getBoundingClientRect();
+          return rect.left >= bounds.left - 2 && rect.right <= bounds.right + 2;
+        }), "Selected November bar must be visible on mobile");
+        await assertLayout(page, `Pending imports ${width}`);
+        await page.getByRole("region", { name: "Rendimiento financiero", exact: true }).scrollIntoViewIfNeeded();
+        await page.screenshot({ path: `outputs/dashboard/pending-imports-${width}.png`, fullPage: true });
+        await page.getByRole("combobox", { name: "Período financiero" }).selectOption("2026-10");
+        assert.match(await pending.innerText(), /0 facturas/);
+      }
       fixtureMode = "september-adjustments";
       for (const width of [1440, 390, 320]) {
         await page.setViewportSize({ width, height: 950 });
@@ -420,4 +457,8 @@ try {
     console.log(`PASS ${role}: responsive layout, purchases stacks, credit notes, period documents, source links, unchanged results, optional fields and access`);
     await context.close();
   }
+} catch (error) {
+  const page = browser.contexts().at(-1)?.pages().at(-1);
+  if (page) await page.screenshot({ path: "outputs/dashboard/failure.png", fullPage: true });
+  throw error;
 } finally { await browser.close(); }
