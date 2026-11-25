@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { planFactoDocumentMirror, mirrorFactoDocuments } from "../supabase/functions/crm-agent/facto-document-mirror.ts";
+import { isPostableFactoDocument } from "../supabase/functions/accounting-center/facto-document-policy.ts";
 
 const entities = [{ id: "company", tax_id: "77.724.382-9" }];
 const invoice = (id = "832", folio = 1558) => ({ id: "integration-" + id, external_id: id,
@@ -12,6 +13,67 @@ const invoice = (id = "832", folio = 1558) => ({ id: "integration-" + id, extern
   totals: { net_amount: 22009, taxes_amount: 4181, total_amount: 26190 } } });
 const prior = (extra = {}) => ({ id: "source", entity_id: "company", source_key: "facto:sale:832",
   external_id: "832", document_type: "sales_invoice", status: "validated", source_updated_at: "2026-09-10T10:00:00+00:00", ...extra });
+const foreignInvoice = () => {
+  const record = invoice();
+  Object.assign(record.payload.header, { received_issued_flag: 0, document_type_id: 57,
+    document_type_taxbureau: "0", issuer_legal_name: "Proveedor extranjero de prueba",
+    issuer_tax_id_code: "FOREIGN-ABC42", receiver_tax_id_code: "77724382-9" });
+  record.payload.totals = { net_amount: 10000, taxes_amount: 1900.38, total_amount: 11900.38 };
+  return record;
+};
+
+test("Foreign invoices are visible pending evidence, not postable purchases", () => {
+  const record = foreignInvoice();
+  const { row } = planFactoDocumentMirror(record, "purchase_documents", entities, []);
+  assert.equal(row.document_type, "purchase_document");
+  assert.equal(row.status, "pending");
+  assert.equal(row.data_quality, "pending");
+  assert.equal(row.source_key, "facto:purchase:832");
+  assert.equal(row.total_amount, 11900.38);
+  assert.equal(row.currency, "CLP");
+  assert.equal(row.counterpart_tax_id, "FOREIGN-ABC42");
+  assert.deepEqual(row.raw_payload, record.payload);
+  assert.equal(isPostableFactoDocument(row), false);
+});
+
+test("Foreign evidence still requires known type, company, identity, currency, totals and closed state", () => {
+  for (const [mutate, reason] of [
+    [r => { r.payload.header.document_type_id = 999; }, "invalid_document"],
+    [r => { r.payload.header.issuer_tax_id_code = ""; }, "foreign_purchase_identity_unverified"],
+    [r => { r.payload.header.issuer_tax_id_code = " "; }, "foreign_purchase_identity_unverified"],
+    [r => { r.external_id = "wrong-native-id"; }, "foreign_purchase_identity_unverified"],
+    [r => { r.payload.header.receiver_tax_id_code = "other"; }, "company_unverified"],
+    [r => { r.payload.header.currency_id = 999; }, "invalid_document"],
+    [r => { r.payload.header.currency = "USD"; }, "invalid_document"],
+    [r => { r.payload.totals.total_amount = 1; }, "invalid_document"],
+    [r => { r.payload.header.document_status = 0; }, "provider_status_requires_review"],
+  ]) {
+    const record = foreignInvoice(); mutate(record);
+    assert.equal(planFactoDocumentMirror(record, "purchase_documents", entities, []).skip, reason);
+  }
+});
+
+test("Foreign invoices retain explicit currency conversion without assuming pesos", () => {
+  const record = foreignInvoice();
+  Object.assign(record.payload.header, { currency: "USD", exchange_rate: 950 });
+  const { row } = planFactoDocumentMirror(record, "purchase_documents", entities, []);
+  assert.equal(row.currency, "USD");
+  assert.equal(row.total_amount, 11900.38);
+  assert.equal(row.total_clp, 11900.38 * 950);
+  assert.equal(row.status, "pending");
+});
+
+test("Foreign synchronization preserves reviewed records and blocks alternative duplicate identities", () => {
+  const record = foreignInvoice();
+  const { row } = planFactoDocumentMirror(record, "purchase_documents", entities, []);
+  for (const status of ["validated", "inconsistent", "posted", "voided", "duplicate"]) {
+    assert.ok(!planFactoDocumentMirror(record, "purchase_documents", entities, [{ ...row, id: "old", status }]).row);
+  }
+  for (const source_key of ["facto-workbook:purchase:1558", "facto:purchase:old-native-id"]) {
+    assert.ok(!planFactoDocumentMirror(record, "purchase_documents", entities,
+      [{ ...row, id: "old", external_id: "old", source_key }]).row);
+  }
+});
 
 test("A new issued invoice becomes a validated document with the original amount, identity and date", () => {
   const { row } = planFactoDocumentMirror(invoice(), "documents", entities, []);
@@ -116,4 +178,19 @@ test("Dashboard refresh is bounded, visibility aware and cleans up listeners", a
   assert.match(source, /!document.hidden/);
   assert.match(source, /if \(running.current/);
   assert.match(source, /removeEventListener\("visibilitychange", onVisible\)/);
+});
+
+test("Foreign invoice replay is idempotent, stays pending and writes only documentary tables", async () => {
+  const db = fakeDb();
+  const record = foreignInvoice();
+  assert.equal((await mirrorFactoDocuments(db, "purchase_documents", [record])).staged, 1);
+  assert.equal((await mirrorFactoDocuments(db, "purchase_documents", [record])).staged, 0);
+  record.updated_at = "2026-09-11T14:05:00.000Z";
+  assert.equal((await mirrorFactoDocuments(db, "purchase_documents", [record])).staged, 1);
+  assert.equal(db.sources.length, 1);
+  assert.equal(db.sources[0].status, "pending");
+  assert.equal(isPostableFactoDocument(db.sources[0]), false);
+  assert.ok(db.tables.every(table => ["accounting_entities", "accounting_source_documents"].includes(table)));
+  assert.ok(db.writes.at(-1).filters.some(([key, value]) => key === "status" && value === "pending"));
+  assert.ok(db.writes.at(-1).filters.some(([key]) => key === "source_updated_at"));
 });

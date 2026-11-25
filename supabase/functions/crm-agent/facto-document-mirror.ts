@@ -25,7 +25,9 @@ export function planFactoDocumentMirror(record: Row, resource: string, entities:
     || Number.isNaN(Date.parse(normalized.issuedOn))
     || new Date(normalized.issuedOn).toISOString().slice(0, 10) !== normalized.issuedOn
     || normalized.totalClp <= 0 || normalized.net < 0 || normalized.exempt < 0 || normalized.tax < 0) return { skip: "invalid_document" };
-  if (normalized.documentType === "purchase_document") return { skip: "foreign_purchase_requires_review" };
+  const foreignPurchase = normalized.documentType === "purchase_document";
+  if (foreignPurchase && (!identity.purchase || String(header.document_type_id) !== "57"
+    || !normalized.taxId.trim() || identity.externalId !== String(record.external_id))) return { skip: "foreign_purchase_identity_unverified" };
   const status = String(header.document_status ?? "");
   if (status !== "1") return { skip: "provider_status_requires_review" };
   const key = `facto:${identity.purchase ? "purchase" : "sale"}:${identity.externalId}`;
@@ -35,12 +37,15 @@ export function planFactoDocumentMirror(record: Row, resource: string, entities:
   if (candidates.length > 1) return { skip: "ambiguous_identity" };
   const previous = candidates[0];
   if (previous && !["validated", "inconsistent", "pending"].includes(previous.status)) return { skip: "protected_accounting_state" };
+  // Foreign invoices are documentary evidence, never automatic accounting approval.
+  if (foreignPurchase && previous && previous.status !== "pending") return { skip: "foreign_purchase_review_protected" };
   if (previous?.source_updated_at && Date.parse(previous.source_updated_at) >= Date.parse(record.updated_at)) return { skip: "already_observed" };
   // An Excel-backed purchase is not a second purchase just because the API ID is new.
-  if (!previous && sameEntity.some(source => String(source.source_key).startsWith("facto-workbook:")
+  if (!previous && sameEntity.some(source => (foreignPurchase || String(source.source_key).startsWith("facto-workbook:"))
     && source.folio === normalized.folio && source.issued_on === normalized.issuedOn
     && source.document_type === normalized.documentType
-    && taxId(source.counterpart_tax_id) === taxId(normalized.taxId))) return { skip: "workbook_identity_requires_review" };
+    && (foreignPurchase ? String(source.counterpart_tax_id || "").trim().toUpperCase() === normalized.taxId.trim().toUpperCase()
+      : taxId(source.counterpart_tax_id) === taxId(normalized.taxId)))) return { skip: "workbook_identity_requires_review" };
   return { previous, row: {
     entity_id: entity.id, source_type: "FACTO", source_key: previous?.source_key || key,
     source_id: record.id ? String(record.id) : null,
@@ -49,7 +54,7 @@ export function planFactoDocumentMirror(record: Row, resource: string, entities:
     issued_on: normalized.issuedOn, due_on: normalized.dueOn, currency: normalized.currency,
     exchange_rate: normalized.exchangeRate, net_amount: normalized.net, tax_amount: normalized.tax,
     exempt_amount: normalized.exempt, total_amount: normalized.total, total_clp: normalized.totalClp,
-    status: "validated", data_quality: "validated", raw_payload: raw,
+    status: foreignPurchase ? "pending" : "validated", data_quality: foreignPurchase ? "pending" : "validated", raw_payload: raw,
     source_created_at: normalized.sourceCreatedAt, source_updated_at: record.updated_at,
     observed_at: record.observed_at, updated_at: record.updated_at,
   } };
