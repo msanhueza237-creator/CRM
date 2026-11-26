@@ -233,6 +233,7 @@
 
 .accounting-center-page .accounting-import-card > label.accounting-report-confirmation,
 .accounting-center-page .facto-cost-return label.accounting-report-confirmation,
+.accounting-center-page .foreign-documentary-review label.accounting-report-confirmation,
 .accounting-center-page .facto-posting-review > label.accounting-report-confirmation {
   display: flex;
   align-items: flex-start;
@@ -1859,3 +1860,12 @@
   .accounting-dashboard-detail td::before { content: attr(data-label); font-size: 12px; font-weight: 600; color: #506b73; }
   .accounting-dashboard-detail .accounting-detail-money { text-align: left; }
 }
+.foreign-documentary-review fieldset { border: 0; padding: 0; min-width: 0; }
+.foreign-documentary-review legend { font-weight: 600; margin-bottom: 12px; }
+.foreign-documentary-review select, .foreign-documentary-review textarea { width: 100%; min-width: 0; max-width: 100%; }
+.foreign-documentary-review select, .foreign-documentary-review textarea { font: inherit; padding: 10px; border: 1px solid var(--accounting-line, #cbd5d7); border-radius: 6px; background: #fff; color: inherit; }
+.foreign-documentary-review .accounting-filter-grid { grid-template-columns: minmax(0, 1fr); }
+.foreign-documentary-review label span { min-width: 0; overflow-wrap: anywhere; }
+.foreign-documentary-review .accounting-panel-heading { align-items: flex-start; }
+.foreign-review-reason { display: grid; gap: 8px; margin: 16px 0; }
+.foreign-documentary-review li { overflow-wrap: anywhere; margin-bottom: 8px; }

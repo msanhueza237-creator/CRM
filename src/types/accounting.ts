@@ -54,6 +54,8 @@ export interface AccountingSourceDocument {
   status: string;
   data_quality: string;
   updated_at: string;
+  foreign_trade_operation_id?: string | null;
+  documentary_review?: { status: string; facto_accounting?: string; reviewed_at?: string; reason?: string; operation_reference?: string; proforma?: string } | null;
 }
 
 export interface AccountingJournalEntry {

@@ -21,6 +21,7 @@ import { dashboardSalesComparison, previousSalesCutoff } from "./dashboard-sales
 import { dashboardPurchaseEvidence, dashboardDocumentTotals, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals } from "./dashboard-purchases.ts";
 import { factoHeader, factoIdentity, factoReferenceLabel, factoPostingDate, isPostableFactoDocument, assertFactoDocumentNotRejected } from "./facto-document-policy.ts";
 import { readSourceDocumentSummaries } from "./source-document-read-model.ts";
+import { foreignDocumentaryReviewPreview, foreignDocumentaryReviewKey } from "./foreign-documentary-review.ts";
 import { normalizeFactoDocument } from "./facto-document-normalization.ts";
 import { confirmedCostSourceIds, assertExistingFactoCost } from "./facto-cost-evidence.ts";
 import { previewFactoCostReturn, costReturnKey } from "./facto-cost-return.ts";
@@ -58,6 +59,16 @@ Deno.serve(async (request) => {
     const user = await authenticate(request, rest);
     const profile = await getProfile(rest, user.id);
     if (!profile?.active) throw new HttpError(403, "Tu usuario no está activo en el CRM.");
+
+    if (route === "facto/foreign-review-options" && request.method === "GET") {
+      if (profile.role !== "administrador") throw new HttpError(403, "Solo administracion puede validar y vincular estas facturas.");
+      return json({ operations: await selectAllRows(rest,
+        "import_shipments?select=id,reference,title,status,updated_at&status=neq.cancelled&order=created_at.desc,id.asc") }, 200, request);
+    }
+    if (route === "facto/foreign-documentary-review" && request.method === "POST") {
+      if (profile.role !== "administrador") throw new HttpError(403, "Solo administracion puede validar y vincular estas facturas.");
+      return json(await reviewForeignDocuments(rest, profile, requestId, await readJson(request)), 200, request);
+    }
 
     if (route === "bootstrap" && request.method === "GET") {
       requirePermission(profile, "view");
@@ -953,6 +964,35 @@ async function applyFactoReceivablesPreview(
     p_correlation_id: requestIdToUuid(requestId),
   }));
   return result;
+}
+
+async function reviewForeignDocuments(rest: RestClient, profile: Profile, requestId: string, payload: JsonRecord) {
+  const entityId = requiredUuid(payload.entityId), operationId = requiredUuid(payload.operationId);
+  const ids = Array.isArray(payload.documentIds) ? payload.documentIds.map(requiredUuid) : [];
+  const reason = String(payload.reason || "").trim();
+  if (!ids.length || ids.length > 20 || new Set(ids).size !== ids.length || reason.length < 20 || reason.length > 1200)
+    throw new HttpError(400, "Selecciona facturas distintas y registra el respaldo de la confirmacion (20 a 1200 caracteres).");
+  const operation = (await selectRows(rest, `import_shipments?select=id,reference,title,status,updated_at&id=eq.${operationId}&limit=1`))[0];
+  const documents = await selectRows(rest, `accounting_source_documents?select=*&entity_id=eq.${entityId}&id=in.(${ids.join(",")})&order=id.asc`);
+  if (!operation || documents.length !== ids.length) throw new HttpError(409, "No se encontro toda la seleccion. Actualiza la lectura.");
+  let preview;
+  try { preview = foreignDocumentaryReviewPreview(documents, operation, entityId, new Date().toLocaleDateString("en-CA", { timeZone: "America/Santiago" })); }
+  catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "La seleccion requiere revision."); }
+  const reviewKey = await foreignDocumentaryReviewKey(preview, reason);
+  if (payload.preview === true) return { preview: { ...preview, reviewKey } };
+  if (payload.confirmed !== true || payload.factoAccountedConfirmed !== true || payload.reviewKey !== reviewKey)
+    throw new HttpError(409, "Previsualiza nuevamente y confirma la vinculacion y la contabilizacion informada en Facto.");
+  try {
+    return asObject(await rpc(rest, "accounting_confirm_foreign_documentary_review", {
+      p_entity_id: entityId, p_operation_id: operationId, p_operation_updated_at: preview.operation.updatedAt,
+      p_expected: preview.documents.map(row => ({ id: row.id, updatedAt: row.updatedAt })),
+      p_reason: reason, p_actor_id: profile.id, p_correlation_id: requestIdToUuid(requestId),
+    }));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("foreign_review_"))
+      throw new HttpError(409, "No se aplico la confirmacion: hay cambios, duplicados, asientos existentes o una seleccion no elegible. Actualiza y revisa las facturas.");
+    throw error;
+  }
 }
 
 async function syncFacto(rest: RestClient, profile: Profile, requestId: string, payload: JsonRecord) {

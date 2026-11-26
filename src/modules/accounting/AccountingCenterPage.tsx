@@ -7,6 +7,7 @@ import { DashboardDetailView } from "./DashboardDetailView";
 import { LoansView } from "./LoansView";
 import { VerifiedFactoCost } from "./VerifiedFactoCost";
 import { FactoPostingReview } from "./FactoPostingReview";
+import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
 import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from "./checkPortfolio";
 import {
@@ -758,6 +759,12 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
     </section>
     : null}
     {preview ? <FactoExcelPreviewDialog preview={preview} busy={busy} close={() => setPreview(null)} runAction={runAction} /> : null}
+    {!excelOnly && data.profile.role === "administrador" ? <ForeignDocumentaryReview entityId={data.entity.id} sources={filteredSources}
+      onReviewed={() => runAction("refresh-foreign-review", async () => undefined, "Confirmacion documental guardada. Sin asientos ni movimientos de inventario.")} /> : null}
+    {!excelOnly && filteredSources.filter(row => row.documentary_review?.status === "confirmed").map(row => <div className="accounting-info-strip" key={`review-${row.id}`}>
+      <span>Factura {row.folio}: validada. Contabilizacion en Facto confirmada por el usuario; no implica asiento en CRM.</span>
+      {data.profile.role === "administrador" && row.foreign_trade_operation_id ? <Link to={`/comercio-exterior?view=operations&operation=${row.foreign_trade_operation_id}`}>Importacion {row.documentary_review?.proforma || row.documentary_review?.operation_reference}</Link> : null}
+    </div>)}
     {!excelOnly && documentId && data.profile.permissions.includes("post") && filteredSources.length === 1 ? <FactoPostingReview key={`posting-${filteredSources[0].id}`} entityId={data.entity.id} source={filteredSources[0]} onPosted={() => runAction("refresh-facto-posting", () => refreshAccountingControls(data.entity.id), "Asiento del documento verificado; informes actualizados.")} /> : null}
     {!excelOnly && documentId && ["administrador", "finanzas"].includes(data.profile.role) && filteredSources.length === 1 ? <VerifiedFactoCost key={filteredSources[0].id} entityId={data.entity.id} source={filteredSources[0]} periods={data.periods} onImported={() => runAction("refresh-verified-cost", () => refreshAccountingControls(data.entity.id), "Costo Facto verificado; informes actualizados.")} /> : null}
     {receivablesPreview ? <FactoReceivablesPreviewDialog detail={receivablesPreview} busy={busy} close={() => setReceivablesPreview(null)} runAction={runAction} /> : null}

@@ -50,6 +50,25 @@ export function getAccountingBootstrap() {
   return accountingRequest<AccountingBootstrap>("bootstrap");
 }
 
+export interface ForeignDocumentaryReviewInput {
+  entityId: string; operationId: string; documentIds: string[]; reason: string;
+}
+export interface ForeignDocumentaryReviewPreview {
+  operation: { id: string; reference: string; title: string; updatedAt: string };
+  documents: Array<{ id: string; folio: string; issuedOn: string; counterpart: string; netClp: number; updatedAt: string }>;
+  netClp: number; reviewKey: string;
+}
+export function getForeignReviewOperations() {
+  return accountingRequest<{ operations: Array<{ id: string; reference: string; title: string }> }>("facto/foreign-review-options");
+}
+export function previewForeignDocumentaryReview(input: ForeignDocumentaryReviewInput) {
+  return accountingRequest<{ preview: ForeignDocumentaryReviewPreview }>("facto/foreign-documentary-review", { method: "POST", body: { ...input, preview: true } });
+}
+export function confirmForeignDocumentaryReview(input: ForeignDocumentaryReviewInput, reviewKey: string) {
+  return accountingRequest<{ reviewed: number; netClp: number; operationId: string; journalEntriesCreated: number; payablesCreated: number; inventoryMovementsCreated: number }>(
+    "facto/foreign-documentary-review", { method: "POST", body: { ...input, reviewKey, confirmed: true, factoAccountedConfirmed: true } });
+}
+
 export function importVerifiedFactoCost(input: { entityId: string; sourceDocumentId: string; amountClp: number; evidence: string }) {
   return accountingRequest<{ entryId: string; amountClp: number; status: string; existing: boolean }>("facto/cost-entry", { method: "POST", body: input });
 }
