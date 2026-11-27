@@ -7,7 +7,7 @@ import * as XLSX from 'xlsx';
 // Exercise the actual UI components with a local, explicit fake API. No CRM session or writes.
 const source = await readFile('src/modules/accounting/AccountingCenterPage.tsx', 'utf8');
 const tree = ts.createSourceFile('page.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = ['ChecksView', 'AccountingImportStatus', 'FactoView', 'FactoExcelPreviewDialog', 'factoPreviewColumns', 'factoProfileLabel', 'Table', 'Status', 'Empty', 'SearchField', 'number', 'clp', 'date', 'dateTime', 'today', 'normalize', 'humanize', 'documentTypeLabel'];
+const names = ['ChecksView', 'AccountingImportStatus', 'factoImportState', 'FactoView', 'FactoExcelPreviewDialog', 'factoPreviewColumns', 'factoProfileLabel', 'Table', 'Status', 'Empty', 'SearchField', 'number', 'clp', 'date', 'dateTime', 'today', 'normalize', 'humanize', 'documentTypeLabel'];
 const pieces = tree.statements.filter(node => names.includes(node.name?.text) || (ts.isVariableStatement(node) && node.declarationList.declarations.some(d => d.name.getText(tree) === 'factoExcelProfiles')));
 const code = ts.transpileModule(pieces.map(node => node.getText(tree)).join('\n'), { compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022 } }).outputText;
 const sample = { customer_name: 'Cliente de prueba', issuer_bank: 'Santander', check_number: '000232', received_on: '2026-09-14', due_on: '2026-09-30', amount_clp: 100000, source_status: 'Activo', source_document_number: '1557' };
@@ -15,7 +15,7 @@ await mkdir('tmp', { recursive: true });
 await writeFile('tmp/facto-checks-browser.jsx', `
 import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Upload, Search, FileSpreadsheet, Download, AlertTriangle, ShieldCheck, X, ScanSearch, RefreshCw, Plus, FileCheck2 } from 'lucide-react';
+import { Upload, Search, FileSpreadsheet, Download, AlertTriangle, ShieldCheck, X, ScanSearch, RefreshCw, Plus, FileCheck2, ArrowRight } from 'lucide-react';
 import { reportPeriod } from '/src/modules/accounting/reportNavigation.ts';
 import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from '/src/modules/accounting/checkPortfolio.ts';
 import '/src/styles.css';
@@ -33,17 +33,23 @@ let confirmations = 0;
 const uploadAccountingEvidence = async () => 'test/cheques.xlsx';
 const previewAccountingFactoExcel = async input => {
  if(input.profile !== 'facto_checks_banco_estado') throw Error('Perfil incorrecto');
- return { profile: input.profile, batch: { id: 'test', file_name: input.fileName },
+ const preview = { profile: input.profile, batch: { id: 'test', file_name: input.fileName },
  summary: { total: 2, new: 2, duplicates: 0, errors: 0, checks_new: 1, checks_update: 1, checks_total: 2, amount_clp: 200000 },
  warnings: ['Los cheques ausentes se conservan. La carga no confirma cobros bancarios.'],
  rows: [{ row_number: 2, fingerprint: 'test1', errors: [], data: sample }, { row_number: 3, fingerprint: 'test2', errors: [], data: { ...sample, check_number: '000234' } }] };
+ if (window.previewScenario === 'large') {
+   preview.rows = Array.from({ length: 601 }, (_, i) => ({ row_number: i + 2, fingerprint: 'test-' + i, errors: i === 600 ? ['Banco emisor faltante.'] : [], data: { ...sample, check_number: String(9000 + i), issuer_bank: i === 600 ? 'Banco no informado' : sample.issuer_bank } }));
+   preview.summary = { ...preview.summary, total: 601, new: 600, errors: 1, checks_new: 600, checks_update: 0, checks_total: 600, amount_clp: 60100000, active_rows: 601, active_amount_clp: 60100000, inactive_rows: 0, inactive_amount_clp: 0 };
+ }
+ return preview;
 };
 const getAccountingFactoExcelPreview = async () => previewAccountingFactoExcel({ profile: 'facto_checks_banco_estado', fileName: 'cheques-actualizados.xlsx' });
-const confirmAccountingFactoExcel = async () => { confirmations += 1; data.batches[0].status = 'imported'; return { imported: 2 }; };
+window.failConfirmation = true;
+const confirmAccountingFactoExcel = async () => { if (window.failConfirmation) throw Error('Hay saldos actualizados después de esta previsualización.'); confirmations += 1; data.batches[0].status = 'imported'; return { imported: 2 }; };
 ${code}
 function App() {
  const [busy, setBusy] = useState(''); const [message, setMessage] = useState('');
- const runAction = async (key, action, success) => { setBusy(key); try { await action(); setMessage(success + ' Confirmaciones: ' + confirmations); return true; } finally { setBusy(''); } };
+ const runAction = async (key, action, success) => { setBusy(key); try { await action(); setMessage(success + ' Confirmaciones: ' + confirmations); return true; } catch { return false; } finally { setBusy(''); } };
  return <main className="accounting-center-page" style={{ padding: 16, maxWidth: 1280, margin: 'auto' }}><h1>Cheques · prueba local</h1>{message && <p role="status">{message}</p>}<AccountingImportStatus data={data} activeView="checks" busy={busy} runAction={runAction} /><ChecksView data={data} busy={busy} runAction={runAction} /></main>;
 }
 createRoot(document.getElementById('root')).render(<App />);
@@ -81,10 +87,27 @@ try {
     assert.equal(await page.getByRole('dialog').count(), 0);
     await preview.click();
     await page.getByRole('button', { name: 'Confirmar y actualizar cheques' }).click();
+    await page.getByRole('dialog').getByRole('alert').filter({ hasText: 'Hay saldos actualizados' }).waitFor();
+    assert.equal(await page.getByRole('dialog').count(), 1, 'failed confirmation stays visible in the dialog');
+    await page.evaluate(() => { window.failConfirmation = false; });
+    await page.getByRole('button', { name: 'Confirmar y actualizar cheques' }).click();
     await page.getByRole('status').filter({ hasText: 'Confirmaciones: 1' }).waitFor();
     assert.equal(await page.getByText('Pendiente de aplicar', { exact: true }).count(), 0);
     assert.equal(await page.getByRole('dialog').count(), 0);
     await page.screenshot({ path: `tmp/cheques-upload-${width}.png`, fullPage: true });
+    await page.evaluate(() => { window.previewScenario = 'large'; });
+    await preview.click();
+    const largeDialog = page.getByRole('dialog');
+    await largeDialog.getByRole('alert').filter({ hasText: 'cheque 9600' }).waitFor();
+    assert.ok(await largeDialog.getByRole('button', { name: 'Confirmar y actualizar cheques' }).isDisabled());
+    await largeDialog.getByRole('checkbox', { name: 'Solo filas con errores' }).check();
+    assert.equal(await largeDialog.locator('tbody tr').count(), 1, 'row errors beyond 500 remain inspectable');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    await page.screenshot({ path: `tmp/cheques-errors-${width}.png`, fullPage: false });
+    await largeDialog.getByRole('checkbox', { name: 'Solo filas con errores' }).uncheck();
+    await largeDialog.getByRole('button', { name: 'Página siguiente' }).click();
+    await largeDialog.getByText('Página 2 de 13', { exact: false }).waitFor();
+    await largeDialog.getByRole('button', { name: 'Cancelar', exact: true }).click();
     assert.deepEqual(errors, []);
     await page.close();
   }

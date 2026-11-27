@@ -6,10 +6,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import * as icons from "lucide-react";
 import { reportPeriod } from "../src/modules/accounting/reportNavigation.ts";
 import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from "../src/modules/accounting/checkPortfolio.ts";
+import { factoFreshnessLabel } from "../src/modules/accounting/factoFreshnessLabel.ts";
 
 const source = await readFile("src/modules/accounting/AccountingCenterPage.tsx", "utf8");
 const tree = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-const names = ["FactoView", "ReceivablesView", "PayablesView", "ChecksView", "FactoExcelPreviewDialog", "documentTypeLabel", "factoPreviewColumns"];
+const names = ["FactoView", "ReceivablesView", "PayablesView", "ChecksView", "FactoExcelPreviewDialog", "documentTypeLabel", "factoPreviewColumns", "AccountingImportStatus", "factoImportState"];
 const pieces = tree.statements.filter((node) => names.includes(node.name?.text)
   || (ts.isVariableStatement(node) && node.declarationList.declarations.some((d) => d.name.getText(tree) === "factoExcelProfiles")));
 const code = ts.transpileModule(pieces.map((node) => node.getText(tree)).join("\n"), {
@@ -18,12 +19,14 @@ const code = ts.transpileModule(pieces.map((node) => node.getText(tree)).join("\
 const label = (value) => value || "Sin fecha";
 let params = new URLSearchParams();
 const context = {
-  React, ...Object.fromEntries(["Upload", "Search", "FileSpreadsheet", "Download", "AlertTriangle", "ShieldCheck", "X", "ScanSearch", "RefreshCw", "Plus", "FileCheck2"].map((name) => [name, icons[name]])), useState: React.useState, useEffect: React.useEffect,
+  React, ...Object.fromEntries(["Upload", "Search", "FileSpreadsheet", "Download", "AlertTriangle", "ShieldCheck", "X", "ScanSearch", "RefreshCw", "Plus", "FileCheck2", "ArrowRight"].map((name) => [name, icons[name]])), useState: React.useState, useEffect: React.useEffect,
   today: () => "2026-09-09", normalize: (text) => String(text).toLowerCase(),
   useSearchParams: () => [params], reportPeriod, reportedChecks, checkInstrumentDate, checkInvoiceNumbers,
+  factoFreshnessLabel,
   number: (value) => Number(value || 0), clp: (value) => `$${Number(value).toLocaleString("es-CL")}`,
   date: label, shortDate: label, dateTime: label, factoProfileLabel: label, humanize: label,
   Empty: ({ text }) => React.createElement("p", null, text),
+  ForeignDocumentaryReview: () => null,
   Status: ({ value }) => React.createElement("span", null, value),
   SearchField: () => React.createElement("input", { placeholder: "Cliente, RUT o documento" }),
   Table: ({ children }) => React.createElement("table", null, React.createElement("tbody", null, children)),
@@ -51,7 +54,10 @@ const payables = renderToStaticMarkup(React.createElement(components.PayablesVie
 assert.match(payables, /Actualizar por cobrar y por pagar desde Excel Facto/);
 assert.match(payables, /aria-controls="payables-excel"/);
 assert.match(payables, /Sin respaldo Excel de proveedores confirmado/);
-const preview = { profile: "facto_unpaid_documents", batch: { id: "test", file_name: "test.xlsx" }, warnings: [], rows: [], summary: { total: 2, new: 1, duplicates: 0, errors: 1, receivables_total_clp: 150000, payables_total_clp: 30000 } };
+const preview = { profile: "facto_unpaid_documents", batch: { id: "test", file_name: "test.xlsx" }, warnings: [], rows: [
+  { row_number: 2, fingerprint: 'a', data: { document_number: '2000' }, errors: [] },
+  { row_number: 3, fingerprint: 'b', data: { document_number: '2001' }, errors: ['Monto faltante.'] },
+], summary: { total: 2, new: 1, duplicates: 0, errors: 1, receivables_total_clp: 150000, payables_total_clp: 30000 } };
 const review = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, { preview, busy: "", close() {}, runAction: props.runAction }));
 assert.match(review, /\$150.000/);
 assert.match(review, /\$30.000/);
@@ -75,10 +81,20 @@ assert.match(checksReview, /Cheques nuevos/);
 assert.match(checksReview, /Cheques a actualizar/);
 assert.match(checksReview, /\$120.000/);
 assert.match(checksReview, /disabled=""[^>]*>Confirmar y actualizar cheques/);
-const checksValid = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, { preview: { ...checksPreview, summary: { ...checksPreview.summary, errors: 0 } }, busy: '', close() {}, runAction: props.runAction }));
+const checksValid = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, { preview: { ...checksPreview, rows: checksPreview.rows.map(row => ({ ...row, errors: [] })), summary: { ...checksPreview.summary, errors: 0 } }, busy: '', close() {}, runAction: props.runAction }));
 assert.doesNotMatch(checksValid, /disabled=""/);
+const genericBatch = { id: 'generic', file_name: 'documentos.xlsx', source_type: 'COLLECTIONS', status: 'previewed', error_count: 0, created_at: '2026-11-27T13:00:00Z', summary: { preview_only: true } };
+const genericStatus = renderToStaticMarkup(React.createElement(components.AccountingImportStatus, { ...props, activeView: 'receivables', data: { ...data, profile: { permissions: ['import'] }, batches: [genericBatch] } }));
+assert.match(genericStatus, /Solo previsualización/);
+assert.match(genericStatus, /Revisar respaldo/);
+assert.doesNotMatch(genericStatus, /Pendiente de aplicar|Revisar y aplicar/);
+assert.equal(components.factoImportState({ ...genericBatch, error_count: 1 }).action, 'Revisar errores');
+const genericReview = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, { preview: { ...preview, batch: genericBatch, summary: { ...preview.summary, preview_only: true, receivables_complete: false } }, busy: '', close() {}, runAction: props.runAction }));
+assert.match(genericReview, /\$150.000/);
+assert.match(genericReview, /solo informado/);
+assert.doesNotMatch(genericReview, />Confirmar/);
 params = new URLSearchParams({ from: "2026-06-01", to: "2026-06-30", search: "ADS", type: "exempt" });
-const sourcesData = { ...data, factoFreshness: {}, factoSyncRuns: [], factoReceivableSyncRuns: [], paymentEvents: [], sources: [
+const sourcesData = { ...data, profile: { role: 'administrador', permissions: [] }, factoFreshness: {}, factoSyncRuns: [], factoReceivableSyncRuns: [], paymentEvents: [], sources: [
   { id: "ads", source_type: "FACTO", document_type: "purchase_exempt_invoice", folio: "1702", issued_on: "2026-06-03", counterpart_name: "ADS CARGO", total_clp: 3128000, currency: "CLP", status: "validated", data_quality: "validated", journal_entry_id: "posted" },
   { id: "other", source_type: "FACTO", document_type: "purchase_invoice", folio: "770", issued_on: "2026-06-03", counterpart_name: "ADS CARGO", total_clp: 101150, currency: "CLP", status: "validated", data_quality: "validated" },
   { id: "old", source_type: "FACTO", document_type: "purchase_exempt_invoice", folio: "1214", issued_on: "2026-01-20", counterpart_name: "ADS CARGO", total_clp: 1860000, currency: "CLP", status: "validated", data_quality: "validated" },

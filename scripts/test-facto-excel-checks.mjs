@@ -40,7 +40,7 @@ assert.equal(localized.rows[0].data.received_on, '2026-09-14');
 assert.deepEqual(localized.rows[0].errors, []);
 const repeated = await parse({ Uno: [header, first], Dos: [header, first] });
 assert.match(repeated.rows[1].errors.join(' '), /repetida/);
-for (const [index, value, expected] of [[0, '', /Titular/], [1, '', /Banco/], [4, '31-02-2026', /recepci/], [5, 'abc', /cobro/], [6, -100, /Monto/], [6, 'abc', /Monto/]]) {
+for (const [index, value, expected] of [[0, '', /Titular/], [1, '', /Banco/], [4, '31-02-2026', /Fecha del cheque/], [5, 'abc', /cobro/], [6, -100, /Monto/], [6, 'abc', /Monto/], [8, '', /Estado/], [8, 'desconocido', /Estado/]]) {
   const invalid = [...first]; invalid[index] = value;
   assert.match((await parse({ Datos: [header, invalid] })).rows[0].errors.join(' '), expected);
 }
@@ -49,6 +49,34 @@ await assert.rejects(parse({ Datos: [header, first], Rota: [second] }), /sin un 
 const noNumber = [...first]; noNumber[3] = ''; noNumber[6] = 'abc';
 assert.match((await parse({ Datos: [header, noNumber] })).rows[0].errors.join(' '), /cheque faltante/);
 assert.equal((await parse({ Datos: [header, first, ['Total', '', '', '', '', '', 60000]] })).rows.length, 1);
+
+// Current Facto export uses Identificador instead of Rut and changes column order.
+const currentHeader = ['Nombre Titular', 'Banco', 'Fecha', 'Razón Social Receptor', 'Detalle', 'Activo/Inactivo', 'Número Documento', 'Número', 'Receptor/Emisor', 'Fecha Cobro', 'Monto', 'Tipo', 'Razón Social Emisor', 'Identificador Emisor', 'Identificador Receptor'];
+const currentRow = ['Cliente de prueba', 'Santander', '01-01-2027', 'Cliente de prueba Limitada', '', 'Activo', '2000', '999', 'Receptor', '', 100000, 'Factura electronica emitida', 'Empresa emisora', '77.222.222-2', '77.111.111-1'];
+const current = await parser.parseFactoExcelWorkbook(workbook({ Datos: [currentHeader, currentRow] }));
+assert.equal(current.profile, 'facto_checks_banco_estado');
+assert.equal(current.rows[0].data.customer_tax_id, '771111111');
+assert.equal(current.rows[0].data.issuer_tax_id, '772222222');
+assert.equal(current.rows[0].data.received_on, '2027-01-01', 'future instrument dates are retained');
+assert.equal(current.summary.active_amount_clp, 100000);
+assert.deepEqual(current.rows[0].errors, []);
+const inactive = [...currentRow]; inactive[5] = 'Inactivo'; inactive[7] = '998'; inactive[9] = '27-11-2026';
+const missingBank = [...currentRow]; missingBank[1] = ''; missingBank[7] = '997';
+const history = await parse({ Datos: [currentHeader, currentRow, missingBank, inactive] });
+assert.equal(history.summary.active_rows, 2);
+assert.equal(history.summary.active_amount_clp, 200000, 'reported totals include invalid rows, never silently drop them');
+assert.equal(history.summary.inactive_rows, 1);
+assert.equal(history.summary.inactive_amount_clp, 100000);
+assert.match(history.rows[1].errors.join(' '), /Banco emisor faltante/);
+assert.notEqual(history.rows[1].data.issuer_bank, 'Santander', 'never infer a missing bank from adjacent rows');
+const conflicting = await parse({ Datos: [[...currentHeader, 'Rut Receptor'], [...currentRow, '773333333']] });
+assert.match(conflicting.rows[0].errors.join(' '), /no coinciden/);
+const outgoing = [...currentRow]; outgoing[8] = 'Emisor';
+assert.match((await parse({ Datos: [currentHeader, outgoing] })).rows[0].errors.join(' '), /Receptor\/Emisor/);
+const reordered = await parse({ Datos: [header, first, currentHeader, currentRow] });
+assert.deepEqual(reordered.rows.flatMap(row => row.errors), []);
+assert.equal(reordered.rows[1].data.check_number, '999');
+await assert.rejects(parse({ Datos: [[...currentHeader, 'Banco'], [...currentRow, 'Otro banco']] }), /encabezados repetidos/);
 
 const source = await readFile('supabase/functions/accounting-center/index.ts', 'utf8');
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -133,6 +161,7 @@ await assert.rejects(confirmFactoExcel({}, {}, 'request', { batchId: 'batch' }),
 assert.ok(writes.every(table => table === 'accounting_checks'), 'no bank movements, payments or journals are created');
 let saved = { id: 'saved', status: 'previewed', row_count: 2, new_count: 2, duplicate_count: 0, error_count: 0, summary: { checks_total: 1 } };
 const previewContext = { ...context, requiredUuid: x => x, requiredText: x => x,
+  factoCheckStatusSummary: parser.factoCheckStatusSummary,
   downloadStorage: async () => new Uint8Array(), sha256Bytes: async () => 'hash',
   parseFactoExcelWorkbook: async () => report, selectRows: async () => [saved], selectAllRows: async () => rows,
 };

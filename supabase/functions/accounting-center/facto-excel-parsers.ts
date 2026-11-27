@@ -58,7 +58,7 @@ function detectProfile(workbook: XLSX.WorkBook, requested?: string): FactoExcelP
   const rows = workbook.SheetNames.flatMap((name) => sheetRows(workbook, 30, name));
   const header = rows.flat().map(normalizeText).join("|");
   if (findGenericDocumentHeader(rows) >= 0 || (header.includes("impago") && header.includes("emisor receptor"))) return "facto_unpaid_documents";
-  if (header.includes("numero cheque") || (header.includes("fecha cobro") && header.includes("rut emisor"))) return "facto_checks_banco_estado";
+  if (findCheckHeader(rows) >= 0 || header.includes("numero cheque") || (header.includes("fecha cobro") && header.includes("rut emisor"))) return "facto_checks_banco_estado";
   if (header.includes("metodo de pago") && header.includes("valor")) return "facto_cash";
   throw new Error("No se reconoció esta planilla Facto. Selecciona el tipo de respaldo antes de previsualizar.");
 }
@@ -230,10 +230,10 @@ function findBalanceHeader(rows: unknown[][]) {
     || findHeader([row], ["tipo documento", "numero", "emisor receptor", "total", "pagado", "impago"]) === 0);
 }
 
-function assertUniqueGenericHeaders(header: string[]) {
+function assertUniqueGenericHeaders(header: string[], label = "El listado general Facto") {
   const labels = header.filter(Boolean);
   if (new Set(labels).size !== labels.length) {
-    throw new Error("El listado general Facto contiene encabezados repetidos. No se adivinará qué columna usar.");
+    throw new Error(`${label} contiene encabezados repetidos. No se adivinará qué columna usar.`);
   }
 }
 
@@ -291,7 +291,10 @@ function parseCheckSheets(workbook: XLSX.WorkBook, profile: FactoExcelProfile): 
   }
   return {
     profile, source_type: "CHECKS", rows: parsed,
-    summary: { amount_clp: sum(parsed, "amount_clp"), settlement_institution: "BancoEstado" },
+    summary: {
+      amount_clp: sum(parsed, "amount_clp"), settlement_institution: "BancoEstado",
+      ...factoCheckStatusSummary(parsed.map((row) => row.data)),
+    },
     warnings: [
       "Se actualizan los cheques incluidos. Los ausentes se conservan: su ausencia no acredita un cobro.",
       "El estado Facto no confirma disponibilidad bancaria. Los cobros conciliados y estados manuales se conservan.",
@@ -302,10 +305,15 @@ function parseCheckSheets(workbook: XLSX.WorkBook, profile: FactoExcelProfile): 
 function parseChecks(rows: unknown[][], profile: FactoExcelProfile): FactoExcelPreview {
   const headerIndex = findCheckHeader(rows);
   if (headerIndex < 0) throw new Error("No se encontró el encabezado del listado de cheques Facto.");
-  const header = rows[headerIndex].map(normalizeText);
+  let header = rows[headerIndex].map(normalizeText);
+  assertUniqueGenericHeaders(header, "El listado de cheques Facto");
   const parsed: FactoExcelRow[] = [];
   for (let index = headerIndex + 1; index < rows.length; index += 1) {
-    if (findCheckHeader([rows[index]]) === 0) continue;
+    if (findCheckHeader([rows[index]]) === 0) {
+      header = rows[index].map(normalizeText);
+      assertUniqueGenericHeaders(header, "El listado de cheques Facto");
+      continue;
+    }
     if (!rows[index].some((cell) => String(cell ?? "").trim())) continue;
     const raw = rowObject(header, rows[index]);
     const checkNumber = textAt(raw, "numero");
@@ -317,9 +325,14 @@ function parseChecks(rows: unknown[][], profile: FactoExcelProfile): FactoExcelP
     if (!checkNumber) errors.push("Número de cheque faltante.");
     if (!textAt(raw, "banco")) errors.push("Banco emisor faltante.");
     if (!textAt(raw, "nombre titular") && !textAt(raw, "razon social receptor")) errors.push("Titular del cheque faltante.");
-    if (!receivedOn) errors.push("Fecha de recepción inválida.");
+    if (!receivedOn) errors.push("Fecha del cheque inválida.");
     if (String(raw["fecha cobro"] ?? "").trim() && !dueOn) errors.push("Fecha de cobro inválida.");
     if (!validAmount(raw.monto) || amount <= 0) errors.push("Monto inválido.");
+    const customerTaxId = checkTaxId(raw, "receptor", errors);
+    const issuerTaxId = checkTaxId(raw, "emisor", errors);
+    if (!["activo", "inactivo"].includes(normalizeText(raw["activo inactivo"]))) errors.push("Estado Activo/Inactivo faltante o desconocido.");
+    const direction = normalizeText(raw["receptor emisor"]);
+    if (direction && direction !== "receptor") errors.push("El cheque no corresponde a un documento recibido en cartera. Revisa Receptor/Emisor.");
     parsed.push({
       row_number: index + 1,
       kind: "check",
@@ -327,7 +340,7 @@ function parseChecks(rows: unknown[][], profile: FactoExcelProfile): FactoExcelP
       errors,
       data: {
         customer_name: textAt(raw, "nombre titular") || textAt(raw, "razon social receptor"),
-        customer_tax_id: normalizeTaxId(textAt(raw, "rut receptor")),
+        customer_tax_id: customerTaxId,
         issuer_bank: textAt(raw, "banco") || "Banco no informado",
         settlement_institution: "BancoEstado",
         received_on: receivedOn,
@@ -338,7 +351,7 @@ function parseChecks(rows: unknown[][], profile: FactoExcelProfile): FactoExcelP
         amount_clp: amount,
         document_type_label: textAt(raw, "tipo"),
         issuer_name: textAt(raw, "razon social emisor"),
-        issuer_tax_id: normalizeTaxId(textAt(raw, "rut emisor")),
+        issuer_tax_id: issuerTaxId,
         detail: textAt(raw, "detalle"),
       },
       raw,
@@ -350,6 +363,24 @@ function parseChecks(rows: unknown[][], profile: FactoExcelProfile): FactoExcelP
     rows: parsed,
     warnings: ["Los cheques quedan pendientes de confirmación contra la futura cartola de BancoEstado."],
     summary: { amount_clp: sum(parsed, "amount_clp"), settlement_institution: "BancoEstado" },
+  };
+}
+
+function checkTaxId(raw: Record<string, unknown>, party: "receptor" | "emisor", errors: string[]) {
+  const values = [`rut ${party}`, `identificador ${party}`]
+    .map((key) => normalizeTaxId(textAt(raw, key))).filter(Boolean);
+  if (new Set(values).size > 1) errors.push(`RUT e Identificador ${party} no coinciden.`);
+  return values[0] || "";
+}
+
+export function factoCheckStatusSummary(rows: Record<string, unknown>[]) {
+  const active = rows.filter((row) => normalizeText(row.source_status) === "activo");
+  const inactive = rows.filter((row) => normalizeText(row.source_status) === "inactivo");
+  return {
+    active_rows: active.length,
+    inactive_rows: inactive.length,
+    active_amount_clp: active.reduce((total, row) => total + Number(row.amount_clp || 0), 0),
+    inactive_amount_clp: inactive.reduce((total, row) => total + Number(row.amount_clp || 0), 0),
   };
 }
 

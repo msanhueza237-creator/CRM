@@ -2,7 +2,7 @@ import { buildFactoFreshness } from "./facto-freshness.ts";
 import { parseBankWorkbook } from "./bank-parsers.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
 import { buildCheckPortfolio } from "./check-portfolio.ts";
-import { isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
+import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
 import {
   buildSuggestedAllocationPlan,
   rankReconciliationCandidates,
@@ -1702,12 +1702,12 @@ async function getFactoExcelPreview(rest: RestClient, batchId: string) {
     const checks = await selectAllRows(rest, `accounting_checks?select=*&entity_id=eq.${batch.entity_id}`);
     const groups = new Map(rows.filter(row => row.status !== "invalid").map(row => [physicalCheckBusinessKey(asObject(row.normalized_data)), asObject(row.normalized_data)]));
     const updates = [...groups.values()].filter(data => findExistingFactoCheck(checks, data)).length;
-    Object.assign(summary, { checks_total: groups.size, checks_new: groups.size - updates, checks_update: updates });
+    Object.assign(summary, factoCheckStatusSummary(rows.map(row => asObject(row.normalized_data))), { checks_total: groups.size, checks_new: groups.size - updates, checks_update: updates });
   }
   return {
     batch, profile: batch.import_profile, warnings: Array.isArray(summary.warnings) ? summary.warnings : [],
     summary: { ...summary, total: rows.length, new: rows.filter(row => (batch.source_type === "CHECKS" ? ["new", "imported", "duplicate"] : ["new", "imported"]).includes(String(row.status))).length, duplicates: Number(batch.duplicate_count), errors: Number(batch.error_count) },
-    rows: rows.slice(0, 500).map(row => ({ row_number: row.row_number, fingerprint: row.fingerprint, errors: row.validation_errors || [], kind: asObject(row.normalized_data).kind, data: row.normalized_data })),
+    rows: rows.map(row => ({ row_number: row.row_number, fingerprint: row.fingerprint, errors: row.validation_errors || [], kind: asObject(row.normalized_data).kind, data: row.normalized_data })),
   };
 }
 
@@ -1788,13 +1788,16 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
     `accounting_import_batches?select=*&entity_id=eq.${entityId}&source_type=eq.${preview.source_type}&file_hash=eq.${fileHash}&limit=1`,
   );
   const saved = existingBatch[0];
+  if (preview.source_type === "COLLECTIONS" && saved?.status === "previewed") {
+    return await getFactoExcelPreview(rest, String(saved.id));
+  }
   if (preview.source_type === "CHECKS" && saved?.status === "previewed" && asObject(saved.summary).checks_total !== undefined) {
     const rows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${saved.id}&order=row_number.asc`);
     if (rows.length !== Number(saved.row_count)) throw new HttpError(409, "El respaldo anterior quedó incompleto y requiere revisión.");
     return {
       batch: saved, profile: preview.profile, warnings: preview.warnings,
-      summary: { total: saved.row_count, new: saved.new_count, duplicates: saved.duplicate_count, errors: saved.error_count, ...asObject(saved.summary) },
-      rows: rows.slice(0, 500).map((row) => ({ row_number: row.row_number, kind: "check", fingerprint: row.fingerprint, errors: row.validation_errors || [], data: row.normalized_data })),
+      summary: { total: saved.row_count, new: saved.new_count, duplicates: saved.duplicate_count, errors: saved.error_count, ...asObject(saved.summary), ...factoCheckStatusSummary(rows.map(row => asObject(row.normalized_data))) },
+      rows: rows.map((row) => ({ row_number: row.row_number, kind: "check", fingerprint: row.fingerprint, errors: row.validation_errors || [], data: row.normalized_data })),
     };
   }
   if (existingBatch.length) throw new HttpError(409, "Este respaldo Facto ya fue cargado. El original anterior permanece guardado y no se duplicó.");
@@ -1838,7 +1841,7 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
     profile: preview.profile,
     warnings: preview.warnings,
     summary: { total: preview.rows.length, new: valid.length, duplicates: duplicates.length, errors: invalid.length, ...preview.summary, ...portfolioSummary },
-    rows: preview.rows.slice(0, 500),
+    rows: preview.rows,
   };
 }
 

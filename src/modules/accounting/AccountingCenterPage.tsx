@@ -131,6 +131,7 @@ export function AccountingCenterPage() {
   const [notice, setNotice] = useState("");
   const [actionError, setActionError] = useState("");
   const [busy, setBusy] = useState("");
+  const [feedbackView, setFeedbackView] = useState(activeView);
 
   function navigate(view: AccountingView) {
     setParams({ view });
@@ -138,6 +139,7 @@ export function AccountingCenterPage() {
   }
 
   async function runAction(key: string, action: () => Promise<unknown>, success: string) {
+    setFeedbackView(activeView);
     setBusy(key);
     setNotice("");
     setActionError("");
@@ -185,8 +187,8 @@ export function AccountingCenterPage() {
       </nav>
 
       {error ? <div className="notice-banner error" role="alert"><AlertTriangle size={18} /><span>{error}{data ? " Se conservan las cifras de la última lectura; su actualización no está confirmada." : ""}{lastSuccessfulReadAt ? ` Última lectura exitosa del CRM: ${dateTime(lastSuccessfulReadAt)}.` : ""}</span></div> : null}
-      {actionError ? <div className="notice-banner error"><AlertTriangle size={18} /> {actionError}</div> : null}
-      {notice ? <div className="notice-banner success"><CheckCircle2 size={18} /> {notice}</div> : null}
+      {actionError && feedbackView === activeView ? <div className="notice-banner error"><AlertTriangle size={18} /> {actionError}</div> : null}
+      {notice && feedbackView === activeView ? <div className="notice-banner success"><CheckCircle2 size={18} /> {notice}</div> : null}
       {loading && !data ? <div className="panel accounting-loading"><LoaderCircle className="spin" /><strong>Consolidando información financiera</strong><span>Validando permisos, períodos y fuentes.</span></div> : null}
 
       {data ? (
@@ -210,6 +212,16 @@ export function AccountingCenterPage() {
       ) : null}
     </section>
   );
+}
+
+function factoImportState(batch: AccountingImportBatch): { label: string; action: string; tone: "danger" | "review" | "success" } {
+  if (Number(batch.error_count) > 0 || batch.status === "failed") return { label: "Archivo con errores", action: "Revisar errores", tone: "danger" };
+  if (batch.summary?.preview_only === true || batch.summary?.source_format === "facto_generic_documents_v1") {
+    return { label: "Solo previsualización", action: "Revisar respaldo", tone: "review" };
+  }
+  if (batch.status === "imported") return { label: "Aplicado", action: "Ver respaldo", tone: "success" };
+  if (batch.status === "partial") return { label: "Con observaciones", action: "Revisar", tone: "review" };
+  return { label: "Pendiente de aplicar", action: "Revisar y aplicar", tone: "review" };
 }
 
 function AccountingImportStatus({ data, activeView, busy, runAction }: ActionViewProps & { activeView: AccountingView }) {
@@ -239,13 +251,14 @@ function AccountingImportStatus({ data, activeView, busy, runAction }: ActionVie
       const latest = batches[0];
       const applied = batches.find((batch) => number(batch.error_count) === 0 && ["imported", "partial"].includes(batch.status) && (batch.status === "imported" || batch.summary?.confirmed_at));
       const pending = latest.status === "previewed";
+      const state = factoImportState(latest);
       return <div className="accounting-import-status-row" key={label}>
         <FileSpreadsheet size={19} />
         <div><strong>{label}</strong><span>{latest.file_name}</span><small>Cargado: {dateTime(latest.created_at)}</small>
           {pending ? <small>Último aplicado: {applied ? `${applied.file_name} · ${dateTime(String(applied.summary?.confirmed_at || applied.created_at))}` : "Ninguno"}</small> : null}
         </div>
-        <Status value={number(latest.error_count) > 0 ? "Archivo con errores" : pending ? "Pendiente de aplicar" : latest.status === "imported" ? "Aplicado" : latest.status === "partial" ? "Con observaciones" : humanize(latest.status)} tone={number(latest.error_count) > 0 ? "danger" : pending || latest.status !== "imported" ? "review" : "success"} />
-        {pending && ["COLLECTIONS", "CHECKS"].includes(latest.source_type) && data.profile.permissions.includes("import") ? <button className="ghost-button" type="button" disabled={Boolean(opening) || Boolean(busy)} onClick={() => void review(latest.id)}><ScanSearch size={16} />{opening === latest.id ? "Abriendo…" : "Revisar y aplicar"}</button> : null}
+        <Status value={state.label} tone={state.tone} />
+        {pending && ["COLLECTIONS", "CHECKS"].includes(latest.source_type) && data.profile.permissions.includes("import") ? <button className="ghost-button" type="button" disabled={Boolean(opening) || Boolean(busy)} onClick={() => void review(latest.id)}><ScanSearch size={16} />{opening === latest.id ? "Abriendo…" : state.action}</button> : null}
       </div>;
     })}
     {error ? <div className="accounting-local-error" role="alert">{error}</div> : null}
@@ -746,7 +759,14 @@ function FactoView({ data, busy, runAction, excelOnly = false, excelProfile }: A
       </section>
       <section className="panel accounting-import-history">
         <div className="accounting-panel-heading"><div><p>Respaldo y trazabilidad</p><h2>{excelProfile === "facto_checks_banco_estado" ? "Historial de cheques" : "Archivos complementarios"}</h2><span>No reemplazan cartolas bancarias ni crean ingresos duplicados.</span></div></div>
-        {supportBatches.length ? <div className="accounting-history-list">{supportBatches.map((batch) => <article key={batch.id}><FileSpreadsheet className="accounting-history-icon" size={18} /><div className="accounting-history-main"><strong title={batch.file_name}>{batch.file_name}</strong><span>{factoProfileLabel(batch.import_profile)} · {dateTime(batch.created_at)}</span></div><small>{batch.new_count} {batch.source_type === "CHECKS" ? batch.status === "previewed" ? "filas válidas" : "cheques procesados" : "nuevos"} · {batch.duplicate_count} duplicados · {batch.error_count} errores</small><div className="accounting-history-actions"><Status value={humanize(batch.status)} tone={batch.status === "imported" ? "success" : batch.status === "failed" ? "danger" : "review"} />{batch.storage_path ? <button aria-label={`Descargar ${batch.file_name}`} className="icon-button" title="Descargar original" type="button" onClick={() => void runAction(`download-${batch.id}`, () => downloadAccountingEvidence(batch.storage_path!, batch.file_name), "Respaldo descargado.")}><Download size={16} /></button> : null}</div></article>)}</div> : <Empty icon={FileSpreadsheet} text="Aún no hay archivos Facto complementarios." />}
+        {supportBatches.length ? <div className="accounting-history-list">{supportBatches.map((batch) => {
+          const state = factoImportState(batch);
+          return <article key={batch.id}><FileSpreadsheet className="accounting-history-icon" size={18} />
+            <div className="accounting-history-main"><strong title={batch.file_name}>{batch.file_name}</strong><span>{factoProfileLabel(batch.import_profile)} · {dateTime(batch.created_at)}</span></div>
+            <small>{batch.new_count} {batch.source_type === "CHECKS" ? batch.status === "previewed" ? "filas válidas" : "cheques procesados" : "nuevos"} · {batch.duplicate_count} duplicados · {batch.error_count} errores</small>
+            <div className="accounting-history-actions"><Status value={state.label} tone={state.tone} />{batch.storage_path ? <button aria-label={`Descargar ${batch.file_name}`} className="icon-button" title="Descargar original" type="button" onClick={() => void runAction(`download-${batch.id}`, () => downloadAccountingEvidence(batch.storage_path!, batch.file_name), "Respaldo descargado.")}><Download size={16} /></button> : null}</div>
+          </article>;
+        })}</div> : <Empty icon={FileSpreadsheet} text="Aún no hay archivos Facto complementarios." />}
       </section>
     </div>
 
@@ -812,30 +832,54 @@ function FactoReceivablesPreviewDialog({ detail, busy, close, runAction }: {
 }
 
 function FactoExcelPreviewDialog({ preview, busy, close, runAction }: { preview: AccountingFactoExcelPreview; busy: string; close: () => void; runAction: ActionRunner }) {
+  const [confirmationError, setConfirmationError] = useState("");
+  const [onlyErrors, setOnlyErrors] = useState(false);
+  const [page, setPage] = useState(0);
   const previewOnly = preview.summary.preview_only === true
     || preview.batch.summary?.preview_only === true
     || preview.summary.source_format === "facto_generic_documents_v1"
     || preview.rows.some((row) => row.data.source_format === "facto_generic_documents_v1");
   const columns = factoPreviewColumns(preview.profile);
   const checks = preview.profile === "facto_checks_banco_estado";
+  const blockingErrors = (checks || preview.profile === "facto_unpaid_documents") && Number(preview.summary.errors) > 0;
+  const invalidRows = preview.rows.filter((row) => row.errors.length > 0);
+  const visibleRows = onlyErrors ? invalidRows : preview.rows;
+  const pageCount = Math.max(1, Math.ceil(visibleRows.length / 50));
+  const currentPage = Math.min(page, pageCount - 1);
+  const incompletePreview = preview.rows.length !== preview.summary.total;
   async function confirm() {
-    if (previewOnly) return;
-    const completed = await runAction("confirm-facto-excel", () => confirmAccountingFactoExcel(preview.batch.id), checks ? "Cartera de cheques actualizada. Sin generar pagos, movimientos bancarios ni asientos." : "Archivo Facto respaldado e integrado sin duplicar documentos ni pagos.");
+    if (previewOnly || incompletePreview || busy || blockingErrors) return;
+    setConfirmationError("");
+    const completed = await runAction("confirm-facto-excel", async () => {
+      try { return await confirmAccountingFactoExcel(preview.batch.id); }
+      catch (caught) {
+        setConfirmationError(caught instanceof Error ? caught.message : "No se pudo aplicar el archivo. La confirmación sigue pendiente.");
+        throw caught;
+      }
+    }, checks ? "Cartera de cheques actualizada. Sin generar pagos, movimientos bancarios ni asientos." : "Archivo Facto respaldado e integrado sin duplicar documentos ni pagos.");
     if (completed) close();
   }
   return <div className="accounting-modal-backdrop"><section className="accounting-modal wide accounting-facto-excel-preview" role="dialog" aria-modal="true" aria-label="Revisar Excel Facto">
-    <div className="accounting-modal-heading"><div><p>Revisión del respaldo</p><h2>{previewOnly ? "Listado general Facto · solo previsualización" : factoProfileLabel(preview.profile)}</h2><span>{preview.batch.file_name}</span></div><button className="icon-button" aria-label="Cerrar" type="button" onClick={close}><X /></button></div>
+    <div className="accounting-modal-heading"><div><p>Revisión del respaldo</p><h2>{previewOnly ? "Listado general Facto · solo previsualización" : factoProfileLabel(preview.profile)}</h2><span>{preview.batch.file_name}</span></div><button className="icon-button" aria-label="Cerrar" disabled={Boolean(busy)} type="button" onClick={close}><X /></button></div>
+    {confirmationError ? <div className="accounting-local-error" role="alert">{confirmationError}</div> : null}
+    {incompletePreview ? <div className="accounting-local-error" role="alert">La previsualización está incompleta: {preview.rows.length} de {preview.summary.total} filas. Cierra y vuelve a abrir la revisión antes de confirmar.</div> : null}
+    {Number(preview.summary.errors) > 0 ? <div className="accounting-import-errors" role="alert"><strong>{preview.summary.errors} {preview.summary.errors === 1 ? "fila requiere" : "filas requieren"} corrección. {blockingErrors ? "Este archivo no se puede aplicar." : "Las filas con errores no se aplicarán."}</strong>
+      <ul>{invalidRows.map((row) => <li key={row.row_number}><strong>{row.data.source_sheet ? `${row.data.source_sheet} · fila ${row.data.source_row}` : `Fila ${row.row_number}`} · {checks ? `cheque ${String(row.data.check_number || "sin número")}` : `documento ${String(row.data.document_number || "sin número")}`}</strong>: {row.errors.join(" ")}</li>)}</ul>
+    </div> : null}
     <div className="accounting-preview-kpis"><span><strong>{preview.summary.total}</strong>Filas</span><span className="positive"><strong>{checks ? number(preview.summary.checks_new) : preview.summary.new}</strong>{checks ? "Cheques nuevos" : "Nuevas"}</span><span><strong>{checks ? number(preview.summary.checks_update) : preview.summary.duplicates}</strong>{checks ? "Cheques a actualizar" : "Duplicadas"}</span><span className="warning"><strong>{preview.summary.errors}</strong>Con errores</span></div>
     {checks ? <p className="accounting-table-note"><strong>{clp(preview.summary.amount_clp)}</strong> informados en el archivo · {number(preview.summary.checks_total)} cheques identificados. No es saldo bancario disponible.</p> : null}
+    {checks && preview.summary.active_rows !== undefined ? <div className="accounting-preview-kpis"><span><strong>{clp(preview.summary.active_amount_clp)}</strong>Activos en este archivo<small>{number(preview.summary.active_rows)} asignaciones, incluidas filas con errores</small></span><span><strong>{clp(preview.summary.inactive_amount_clp)}</strong>Inactivos en este archivo<small>{number(preview.summary.inactive_rows)} asignaciones · cobro bancario no acreditado</small></span></div> : null}
     {previewOnly ? <div className="accounting-review-note" role="status"><ShieldCheck size={16} /><span>Solo lectura: no se aplicarán registros ni se cerrarán documentos ausentes. Los saldos son informados por el archivo, no una cartera completa. Total Impuestos se conserva como agregado sin desglose de IVA.</span></div> : null}
+    {previewOnly ? <p className="accounting-table-note">Para actualizar la cartera falta el reporte completo de Documentos Impagos, con su período y sin filtros de cliente, proveedor o tipo. Este listado general no acredita ese alcance.</p> : null}
     {preview.warnings.map((warning) => <div className="accounting-review-note" key={warning}><AlertTriangle size={16} />{warning}</div>)}
     {preview.profile === "facto_unpaid_documents" ? <>
-      <div className="accounting-preview-kpis"><span><strong>{preview.summary.receivables_complete === false ? "Sin cambios" : clp(preview.summary.receivables_total_clp)}</strong>Saldo por cobrar CLP<small>{number(preview.summary.receivables_documents)} documentos emitidos</small></span><span><strong>{preview.summary.payables_complete === false ? "Sin cambios" : clp(preview.summary.payables_total_clp)}</strong>Saldo por pagar CLP<small>{number(preview.summary.payables_documents)} documentos recibidos</small></span></div>
+      <div className="accounting-preview-kpis"><span><strong>{clp(preview.summary.receivables_total_clp)}</strong>Saldo por cobrar CLP<small>{number(preview.summary.receivables_documents)} documentos emitidos{previewOnly ? " · solo informado" : ""}</small></span><span><strong>{clp(preview.summary.payables_total_clp)}</strong>Saldo por pagar CLP<small>{number(preview.summary.payables_documents)} documentos recibidos{previewOnly ? " · solo informado" : ""}</small></span></div>
       {number(preview.summary.adjustment_documents) > 0 ? <p className="accounting-table-note">{number(preview.summary.adjustment_documents)} notas de crédito: respaldo documental, no deuda adicional.</p> : null}
     </> : null}
-    <Table headers={["Fila", ...columns.headers, "Validación"]}>{preview.rows.slice(0, 200).map((row) => <tr key={`${row.row_number}-${row.fingerprint}`}><td data-label="Fila">{row.data.source_sheet ? `${row.data.source_sheet} · ${row.data.source_row}` : row.row_number}</td>{columns.values(row.data).map((cell, index) => <td data-label={columns.headers[index]} key={`${row.fingerprint}-${columns.headers[index]}`}>{cell}</td>)}<td data-label="Validación"><Status value={row.errors.length ? row.errors.join(" ") : "Correcto"} tone={row.errors.length ? "danger" : "success"} /></td></tr>)}</Table>
-    {preview.summary.total > 200 ? <p className="accounting-table-note">Se muestran 200 de {preview.summary.total} filas{previewOnly ? "; el archivo no se aplicará." : "; al confirmar se procesará el archivo completo."}</p> : null}
-    <div className="accounting-modal-actions"><button className="ghost-button" type="button" onClick={close}>{previewOnly ? "Cerrar" : "Cancelar"}</button>{!previewOnly ? <button className="primary-button" disabled={Boolean(busy) || Number(preview.summary.new) === 0 || ((checks || preview.profile === "facto_unpaid_documents") && Number(preview.summary.errors) > 0)} type="button" onClick={() => void confirm()}>{busy === "confirm-facto-excel" ? "Integrando…" : checks ? "Confirmar y actualizar cheques" : `Confirmar ${preview.summary.new} registros`}</button> : null}</div>
+    {invalidRows.length > 0 ? <label className="accounting-check"><input type="checkbox" checked={onlyErrors} onChange={(event) => { setOnlyErrors(event.target.checked); setPage(0); }} /> Solo filas con errores</label> : null}
+    <Table headers={["Fila", ...columns.headers, "Validación"]}>{visibleRows.slice(currentPage * 50, (currentPage + 1) * 50).map((row) => <tr key={`${row.row_number}-${row.fingerprint}`}><td data-label="Fila">{row.data.source_sheet ? `${row.data.source_sheet} · ${row.data.source_row}` : row.row_number}</td>{columns.values(row.data).map((cell, index) => <td data-label={columns.headers[index]} key={`${row.fingerprint}-${columns.headers[index]}`}>{cell}</td>)}<td data-label="Validación"><Status value={row.errors.length ? row.errors.join(" ") : "Correcto"} tone={row.errors.length ? "danger" : "success"} /></td></tr>)}</Table>
+    {pageCount > 1 ? <div className="accounting-preview-pagination"><button className="ghost-button" aria-label="Página anterior" disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)}><ArrowRight style={{ transform: "rotate(180deg)" }} size={16} /></button><span>Página {currentPage + 1} de {pageCount} · {visibleRows.length} filas</span><button className="ghost-button" aria-label="Página siguiente" disabled={currentPage + 1 === pageCount} onClick={() => setPage(currentPage + 1)}><ArrowRight size={16} /></button></div> : null}
+    <div className="accounting-modal-actions"><button className="ghost-button" disabled={Boolean(busy)} type="button" onClick={close}>{previewOnly ? "Cerrar" : "Cancelar"}</button>{!previewOnly ? <button className="primary-button" disabled={Boolean(busy) || incompletePreview || Number(preview.summary.new) === 0 || blockingErrors} type="button" onClick={() => void confirm()}>{busy === "confirm-facto-excel" ? "Integrando…" : checks ? "Confirmar y actualizar cheques" : `Confirmar ${preview.summary.new} registros`}</button> : null}</div>
   </section></div>;
 }
 

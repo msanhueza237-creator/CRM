@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import ts from 'typescript';
 import { LatestReadQueue } from '../src/modules/accounting/latestReadQueue.ts';
 import { analyzeFactoReceivablesSnapshot, isVerifiedFactoReceivableBalanceSource } from '../supabase/functions/accounting-center/facto-receivables.ts';
+import { readStatementClosings, statementClosingBalance, validatedBankBalance } from '../supabase/functions/accounting-center/bank-statement-balance.ts';
 
 const source = await readFile('supabase/functions/accounting-center/index.ts', 'utf8');
 function load(names, context = {}) {
@@ -14,7 +15,7 @@ function load(names, context = {}) {
   return new Function(...Object.keys(context), `${code};return {${names.join(',')}}`)(...Object.values(context));
 }
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
-const base = { HttpError, asObject: x => x || {}, numeric: x => Number(x || 0), requiredUuid: x => x };
+const base = { HttpError, asObject: x => x || {}, numeric: x => Number(x || 0), requiredUuid: x => x, readStatementClosings, statementClosingBalance, validatedBankBalance };
 const helpers = load(['dateTimeValue', 'normalizeText', 'bankRealitySequence', 'isFactoSnapshotCurrent'], base);
 test('Excel confirmation uses bounded document pages instead of loading all electronic attachments', () => {
   const tree = ts.createSourceFile('test.ts', source, ts.ScriptTarget.Latest, true);
@@ -69,6 +70,7 @@ test('legacy cheque previews classified as duplicates can still update the exist
   const batch = { id: 'checks', entity_id: 'entity', source_type: 'CHECKS', status: 'previewed', row_count: 2, duplicate_count: 1, error_count: 0 };
   const rows = ['duplicate', 'new'].map((status, i) => ({ row_number: i + 1, status, normalized_data: { number: i + 1 } }));
   const context = { ...base, selectRows: async () => [batch],
+    factoCheckStatusSummary: () => ({ active_rows: 2 }),
     selectAllRows: async (_, query) => query.startsWith('accounting_checks') ? [{ number: 1 }] : rows,
     physicalCheckBusinessKey: data => String(data.number),
     findExistingFactoCheck: (checks, data) => checks.find(check => check.number === data.number),
@@ -78,6 +80,29 @@ test('legacy cheque previews classified as duplicates can still update the exist
   assert.equal(preview.summary.checks_total, 2);
   assert.equal(preview.summary.checks_update, 1);
   assert.equal(preview.summary.checks_new, 1);
+  assert.equal(preview.summary.active_rows, 2);
+});
+
+test('preview includes every row and errors beyond row 500', async () => {
+  const batch = { id: 'large', source_type: 'COLLECTIONS', status: 'previewed', row_count: 601, duplicate_count: 0, error_count: 1, summary: {} };
+  const rows = Array.from({ length: 601 }, (_, i) => ({ row_number: i + 2, status: i === 600 ? 'invalid' : 'new', normalized_data: {}, validation_errors: i === 600 ? ['Monto inválido.'] : [] }));
+  const { getFactoExcelPreview } = load(['getFactoExcelPreview'], { ...base, selectRows: async () => [batch], selectAllRows: async () => rows });
+  const result = await getFactoExcelPreview({}, batch.id);
+  assert.equal(result.rows.length, 601);
+  assert.deepEqual(result.rows[600].errors, ['Monto inválido.']);
+});
+
+test('same unconfirmed documents file reopens its preview without duplicate rows or portfolio writes', async () => {
+  const saved = { id: 'pending', status: 'previewed' };
+  const readOnly = { summary: { preview_only: true }, rows: [], source_type: 'COLLECTIONS', profile: 'facto_unpaid_documents' };
+  let reopened = 0;
+  const context = { ...base, requiredText: x => x, downloadStorage: async () => new Uint8Array(), sha256Bytes: async () => 'hash',
+    parseFactoExcelWorkbook: async () => readOnly, selectRows: async () => [saved],
+    getFactoExcelPreview: async (_, id) => { assert.equal(id, saved.id); reopened++; return { ...readOnly, batch: saved }; },
+  };
+  const handler = load(['previewFactoExcel'], context);
+  assert.equal((await handler.previewFactoExcel({}, {}, { entityId: 'entity', storagePath: 'original', fileName: 'documentos.xlsx', profile: readOnly.profile })).batch.id, saved.id);
+  assert.equal(reopened, 1);
 });
 
 const applied = { id: 'new-batch', entity_id: 'entity', created_at: '2026-09-15T10:00:00Z', summary: { confirmed_at: '2026-09-15T10:01:00Z', coverage_from: '2026-01-01', coverage_to: '2026-09-15', receivables_complete: true, receivables_documents: 16, payables_documents: 3 } };
@@ -140,8 +165,9 @@ test('duplicate-only bank imports retain the latest balance evidence without pos
 
 test('bank display uses new statement balance, including duplicate-only files, over an older same-day snapshot', async () => {
   const old = { id: 'tx', bank_account_id: 'account', transaction_date: '2026-09-15', created_at: '2026-09-15T08:00:00Z', balance: 100, currency: 'CLP', exchange_rate: 1 };
-  const batch = { id: 'new', created_at: '2026-09-15T11:00:00Z', file_name: 'new.xlsx', summary: { bank_account_id: 'account', statement_balance: { transaction_date: '2026-09-15', balance: 200, currency: 'CLP', exchange_rate: 1, row_number: 2 } } };
-  const context = { ...base, ...helpers, selectAllRows: async (_, query) => query.startsWith('accounting_import_batches') ? [batch] : query.startsWith('accounting_bank_transactions') ? [old] : [] };
+  const batch = { id: 'new', row_count: 2, created_at: '2026-09-15T11:00:00Z', file_name: 'new.xlsx', summary: { bank_account_id: 'account', statement_balance: { transaction_date: '2026-09-15', balance: 200, currency: 'CLP', exchange_rate: 1, row_number: 2 } } };
+  const importRows = [1, 2].map(n => ({ row_number: n, status: 'duplicate', normalized_data: { transaction_date: '2026-09-15', balance: n * 100, amount: 100, currency: 'CLP' } }));
+  const context = { ...base, ...helpers, selectAllRows: async (_, query) => query.startsWith('accounting_import_batches') ? [batch] : query.startsWith('accounting_bank_transactions') ? [old] : query.startsWith('accounting_import_rows') ? importRows : [] };
   const accounts = [{ id: 'account', ledger_account_id: 'ledger', institution: 'BancoEstado', currency: 'CLP', account_number_masked: '123' }];
   const snapshots = [{ bank_account_id: 'account', as_of_date: '2026-09-15', created_at: '2026-09-15T10:00:00Z', balance: 150, balance_clp: 150 }];
   const { buildBankReality } = load(['buildBankReality'], context);

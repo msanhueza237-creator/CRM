@@ -73,6 +73,14 @@ assert.equal(dateWorkbook.rows[0].data.issued_on, '2026-09-09');
 assert.deepEqual(dateWorkbook.rows[0].errors, []);
 await assert.rejects(parser.parseFactoExcelWorkbook(workbook({ Una: [header, sale], Malformada: [purchase] })), /sin un encabezado/);
 
+const generalHeader = ['Documento', 'Fecha Doc.', 'Folio Documento', 'Razón Social', 'Rut', 'Total Neto', 'Total Impuestos', 'Total Documento', 'Pagado', 'Impago'];
+const generalSale = ['Factura electronica emitida', '09-09-2026', '1557', 'Cliente Uno', '77.111.111-1', 100000, 19000, 119000, 19000, 100000];
+const general = await parser.parseFactoExcelWorkbook(workbook({ Datos: [generalHeader, generalSale] }));
+assert.equal(general.summary.preview_only, true, 'general-list headers do not prove a complete unpaid portfolio');
+assert.equal(general.summary.allow_absent_closure, false);
+assert.equal(general.summary.receivables_total_clp, 100000);
+assert.equal(general.rows[0].data.tax_clp, null, 'aggregate taxes must not be invented as IVA');
+
 const edgeSource = await readFile('supabase/functions/accounting-center/index.ts', 'utf8');
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
 const helpers = loadFunctions(edgeSource, { HttpError }, ['findFactoSourceDocument', 'normalizeDocumentNumber', 'normalizeTaxForMatch', 'normalizeText']);
@@ -153,6 +161,12 @@ const context = {
   publishFactoExcelReceivablesSnapshot: async () => ({ published: true }),
 };
 const handler = loadFunctions(edgeSource, context, ['confirmFactoExcel', 'factoOpenBalanceKind', 'assertFactoPortfolioIsCurrent']);
+const previousSummary = batch.summary;
+batch.summary = { ...previousSummary, preview_only: true, source_format: 'facto_generic_documents_v1' };
+await assert.rejects(handler.confirmFactoExcel({}, { id: 'admin' }, 'request', { batchId: batch.id, completeReport: true }), /solo de previsualización/);
+assert.deepEqual(writes, [], 'a caller cannot override the read-only parser policy');
+assert.deepEqual(patches, []);
+batch.summary = previousSummary;
 const result = await handler.confirmFactoExcel({}, { id: 'admin' }, 'request', { batchId: batch.id });
 assert.equal(result.portfolioSnapshot.payables_total_clp, 200000);
 assert.equal(ap[0].reported_balance_clp, 200000);
