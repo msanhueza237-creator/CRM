@@ -113,3 +113,52 @@ export function creditNoteCostPeriod(reviews: CreditNoteCostReview[], from: stri
     costCreditNotes: round(reviews.reduce((total, r) => total + r.reversals.filter(e => within(e.date)).reduce((n, e) => n + e.amount, 0), 0)),
   };
 }
+
+// Exclude only a verified, fully cancelled sale with no cost movements from the
+// new-cost queue. Its sales evidence and pending reversal review stay intact.
+export function cancelledSalesCostExclusions(
+  documents: Row[], reviews: CreditNoteCostReview[],
+  evidence: ReturnType<typeof dashboardSalesEvidence>, lines: Row[], accounts: Row[],
+) {
+  const sources = new Map(documents.map(d => [text(d.id), d]));
+  const sales = new Map(evidence.map(d => [d.id, d]));
+  const accountMap = new Map(accounts.map(a => [text(a.id), a]));
+  const costMovementSourceIds = new Set<string>();
+  const income = new Map<string, { net: number; lastDate: string; valid: boolean }>();
+  for (const line of lines) {
+    const entry = object(line.accounting_journal_entries), id = text(entry.source_document_id), account = accountMap.get(text(line.account_id));
+    if (!id || !account) continue;
+    if (["cost_of_sales", "inventory"].includes(text(account.classification))) costMovementSourceIds.add(id);
+    if (account.account_type !== "income") continue;
+    const value = amount(line.credit_clp) - amount(line.debit_clp), date = text(entry.entry_date);
+    const posting = income.get(id) || { net: 0, lastDate: "", valid: true };
+    posting.net += value;
+    posting.valid &&= entry.status === "posted" && Number.isFinite(value) && /^\d{4}-\d{2}-\d{2}$/.test(date);
+    if (date > posting.lastDate) posting.lastDate = date;
+    income.set(id, posting);
+  }
+  const result = new Map<string, { noteId: string; noteFolio: string; effectiveOn: string }>();
+  for (const review of reviews) {
+    if (review.kind !== "cancellation" || !review.invoiceId || review.originalCost !== null || review.reversedCost !== null
+      || costMovementSourceIds.has(review.invoiceId) || costMovementSourceIds.has(review.id)) continue;
+    const invoice = sources.get(review.invoiceId), note = sources.get(review.id), noteEvidence = sales.get(review.id), posting = income.get(review.id);
+    if (!invoice || !note || !sales.has(review.invoiceId) || !noteEvidence?.posted
+      || !posting?.valid || Math.abs(posting.net - noteEvidence.netClp) >= 0.005
+      || invoice.currency !== "CLP" || note.currency !== "CLP"
+      || !isPostableFactoDocument(invoice) || !isPostableFactoDocument(note)
+      || [invoice, note].some(d => text(factoHeader(object(d.raw_payload)).taxbureau_validation_status) !== "3")) continue;
+    const moneyFields = ["net_amount", "exempt_amount", "tax_amount", "total_clp"];
+    if (moneyFields.some(field => {
+      const left = amount(invoice[field]), right = amount(note[field]);
+      return !Number.isFinite(left) || !Number.isFinite(right) || left < 0 || right < 0 || Math.abs(left - right) >= 0.005;
+    }) || amount(invoice.total_clp) <= 0) continue;
+    const relatedNotes = [...sources.values()].filter(d => d.document_type === "sales_credit_note"
+      && d.entity_id === invoice.entity_id && d.source_type === "FACTO" && !isRejectedFactoDocument(d)
+      && creditNoteReferences(d).some(ref => (ref.document_id && text(ref.document_id) === text(invoice.external_id))
+        || (text(ref.reference_number) === text(invoice.folio) && text(ref.reference_date) === text(invoice.issued_on))));
+    if (relatedNotes.length !== 1 || text(relatedNotes[0].id) !== review.id) continue;
+    result.set(review.invoiceId, { noteId: review.id, noteFolio: review.folio,
+      effectiveOn: review.issuedOn > posting.lastDate ? review.issuedOn : posting.lastDate });
+  }
+  return result;
+}

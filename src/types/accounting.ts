@@ -482,7 +482,7 @@ export interface AccountingDashboardAnalytics {
     reversals: Array<{ id: string; date: string; amount: number }> }>;
   detail?: {
     ledgerAvailable: boolean;
-    sales: Array<{ id: string; folio: string; issuedOn: string; recognizedOn: string; netClp: number; posted: boolean; creditNote: boolean; exactCost: boolean; counterpart: string }>;
+    sales: Array<{ id: string; folio: string; issuedOn: string; recognizedOn: string; netClp: number; posted: boolean; creditNote: boolean; exactCost: boolean; counterpart: string; costCancellation?: { noteId: string; noteFolio: string; effectiveOn: string } }>;
     ledger: Array<{ id: string; sourceId: string; issuedOn: string; date: string; entryNumber: string; description: string; status: string; accountType: string; accountCode: string; accountName: string; debit: number; credit: number }>;
   };
   available: boolean;
@@ -524,6 +524,7 @@ export interface AccountingDashboardAnalytics {
     operatingProfit: number | null;
   };
   costCoverage: {
+    cancelledWithoutCost?: number;
     totalSalesDocuments: number;
     salesWithExactCost: number;
     missingSalesCost: number;

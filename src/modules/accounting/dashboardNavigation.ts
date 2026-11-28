@@ -76,7 +76,9 @@ export function dashboardDetailRows(analytics: AccountingDashboardAnalytics, met
   }));
   const pending = issued.filter(row => !row.posted).map(row => documentRow(row));
   if (metric === "sales-pending") return pending;
-  if (metric === "cost-missing" || metric === "cost-confirmed") return issued.filter(row => !row.creditNote && row.exactCost === (metric === "cost-confirmed")).map(row => ({ ...documentRow(row), status: row.exactCost ? "Costo confirmado en CRM" : "Costo pendiente en CRM" }));
+  if (metric === "cost-missing" || metric === "cost-confirmed") return issued.filter(row => !row.creditNote && row.exactCost === (metric === "cost-confirmed")
+    && (metric !== "cost-missing" || !(row.costCancellation && row.costCancellation.effectiveOn <= to)))
+    .map(row => ({ ...documentRow(row), status: row.exactCost ? "Costo confirmado en CRM" : "Costo pendiente en CRM" }));
   if (metric === "sales-issued") return issued.filter(row => !row.creditNote).map(row => documentRow(row));
   if (metric === "sales-issued-credit") return issued.filter(row => row.creditNote).map(row => documentRow(row));
   if (metric === "sales-period-net") return issued.map(row => documentRow(row));

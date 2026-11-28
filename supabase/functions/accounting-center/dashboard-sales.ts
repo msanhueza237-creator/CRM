@@ -57,7 +57,7 @@ export function dashboardSalesEvidence(documents: Row[], lines: Row[], incomeAcc
 }
 
 export function dashboardSalesPeriodBridge(
-  documents: ReturnType<typeof dashboardSalesEvidence>, from: string, to: string,
+  documents: Array<ReturnType<typeof dashboardSalesEvidence>[number] & { costCancellation?: { effectiveOn: string } }>, from: string, to: string,
   recognizedSales: number, exactCostSourceIds: Set<string>,
 ) {
   const issued = documents.filter(document => document.issuedOn >= from && document.issuedOn <= to);
@@ -71,5 +71,6 @@ export function dashboardSalesPeriodBridge(
   return { salesIssued, salesIssuedDocuments: sales.length, salesIssuedCreditNotes, salesPeriodNet,
     salesPriorCreditAdjustments,
     salesOtherAdjustments: recognizedSales - salesPeriodNet - salesPriorCreditAdjustments,
-    salesCostMissingDocuments: sales.filter(document => !exactCostSourceIds.has(document.id)).length };
+    salesCostMissingDocuments: sales.filter(document => !exactCostSourceIds.has(document.id)
+      && !(document.costCancellation && document.costCancellation.effectiveOn <= to)).length };
 }

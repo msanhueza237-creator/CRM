@@ -7,7 +7,7 @@ import { dashboardSalesComparison, previousSalesCutoff } from "../supabase/funct
 import { dashboardPurchaseEvidence, dashboardDocumentTotals, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals } from "../supabase/functions/accounting-center/dashboard-purchases.ts";
 import { isPostableFactoDocument } from "../supabase/functions/accounting-center/facto-document-policy.ts";
 import { confirmedCostSourceIds } from "../supabase/functions/accounting-center/facto-cost-evidence.ts";
-import { creditNoteCostReview, creditNoteCostPeriod } from "../supabase/functions/accounting-center/credit-note-costs.ts";
+import { creditNoteCostReview, creditNoteCostPeriod, cancelledSalesCostExclusions } from "../supabase/functions/accounting-center/credit-note-costs.ts";
 import { customerProfitability } from "../supabase/functions/accounting-center/customer-profitability.ts";
 import { dashboardDetailRows } from "../src/modules/accounting/dashboardNavigation.ts";
 
@@ -34,10 +34,90 @@ async function build(documents, lines, { failLedger = false, asOf = "2026-09-09"
     }
     throw new Error(`Unexpected query: ${path}`);
   };
-  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", "dashboardPendingInternationalEvidence", "dashboardPendingPurchaseTotals", `${javascript}\nreturn buildDashboardAnalytics;`)(
-    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals);
+  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", "dashboardPendingInternationalEvidence", "dashboardPendingPurchaseTotals", "cancelledSalesCostExclusions", `${javascript}\nreturn buildDashboardAnalytics;`)(
+    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals, cancelledSalesCostExclusions);
   return run({}, "entity", asOf, documents, accounts, includeDetails);
 }
+
+function cancelledSaleFixture() {
+  const identity = { entity_id: "entity", source_type: "FACTO", counterpart_tax_id: "12345678-9" };
+  const invoice = doc("cancelled-sale", 1000, "2026-07-17", { ...identity, external_id: "723", folio: "1528", raw_payload: { taxbureau_validation_status: 3 } });
+  const credit = doc("cancellation", 1000, "2026-08-20", { ...identity, folio: "79", document_type: "sales_credit_note",
+    raw_payload: { taxbureau_validation_status: 3, references: [{ document_id: 723, reference_number: 1528, reference_date: invoice.issued_on, reference_type: 1, document_type_taxbureau: 33 }] } });
+  return { invoice, credit, lines: [line(invoice.id, 1000, invoice.issued_on), line(credit.id, -1000, credit.issued_on)] };
+}
+
+test("Verified full cancellation without cost is separated, not fabricated as exact cost or resolved reversal", async () => {
+  const { invoice, credit, lines } = cancelledSaleFixture();
+  const result = await build([invoice, credit], lines, { includeDetails: true });
+  assert.equal(result.current.sales, 0);
+  assert.equal(result.current.costs, 0);
+  assert.equal(result.current.creditNoteCostPending, 1);
+  assert.equal(result.current.salesCostMissingDocuments, 0);
+  assert.equal(result.costCoverage.cancelledWithoutCost, 1);
+  assert.equal(result.costCoverage.salesWithExactCost, 0);
+  assert.equal(result.costCoverage.totalSalesDocuments, 0);
+  assert.equal(result.detail.sales.find(d => d.id === invoice.id).exactCost, false);
+  assert.deepEqual(result.detail.sales.find(d => d.id === invoice.id).costCancellation,
+    { noteId: credit.id, noteFolio: "79", effectiveOn: "2026-08-20" });
+  assert.equal(dashboardDetailRows(result, "cost-missing", result.from, result.to).length, 0);
+  assert.equal(dashboardDetailRows(result, "cost-confirmed", result.from, result.to).length, 0);
+  assert.equal(dashboardDetailRows(result, "sales-issued", result.from, result.to).length, 1);
+  assert.equal(dashboardDetailRows(result, "credit-cost-review", result.from, result.to).length, 1);
+  assert.ok(result.warnings.some(w => w.includes("ventas anuladas totalmente") && w.includes("1528")));
+  const july = result.monthly.find(m => m.period === "2026-07");
+  assert.equal(july.salesCostMissingDocuments, 1, "A later cancellation must not hide July's pending cost");
+  assert.equal(dashboardDetailRows(result, "cost-missing", july.from, july.to).length, 1);
+  const beforeCancellation = await build([invoice, credit], lines, { asOf: "2026-07-31" });
+  assert.equal(beforeCancellation.costCoverage.cancelledWithoutCost, 0);
+});
+
+for (const scenario of ["partial", "rejected", "unknown-sii", "currency", "tax", "total", "missing-amount", "unposted", "duplicate-note", "unbalanced-cost", "unbalanced-reversal", "duplicate-invoice", "wrong-income", "reversed-income"]) {
+  test(`Cancellation exclusions fail closed for ${scenario}`, async () => {
+    const { invoice, credit, lines } = cancelledSaleFixture();
+    const documents = [invoice, credit];
+    if (scenario === "partial") credit.raw_payload.references[0].reference_type = 3;
+    if (scenario === "rejected") credit.raw_payload.taxbureau_validation_status = 5;
+    if (scenario === "unknown-sii") delete credit.raw_payload.taxbureau_validation_status;
+    if (scenario === "currency") { credit.currency = "USD"; credit.exchange_rate = 1; }
+    if (scenario === "tax") credit.tax_amount -= 1;
+    if (scenario === "total") credit.total_clp -= 1;
+    if (scenario === "missing-amount") credit.exempt_amount = null;
+    if (scenario === "unposted") lines.pop();
+    if (scenario === "duplicate-note") documents.push({ ...credit, id: "other-note", status: "draft" });
+    if (scenario === "unbalanced-cost") lines.push(line(invoice.id, 50, invoice.issued_on, "cost"));
+    if (scenario === "unbalanced-reversal") lines.push(line(credit.id, -50, credit.issued_on, "cost"));
+    if (scenario === "duplicate-invoice") documents.push({ ...invoice, id: "other-invoice" });
+    if (scenario === "wrong-income") lines[1].credit_clp = -999;
+    if (scenario === "reversed-income") lines[1].accounting_journal_entries.status = "reversed";
+    const result = await build(documents, lines, { includeDetails: true });
+    assert.equal(result.costCoverage.cancelledWithoutCost, 0);
+    assert.equal(result.current.salesCostMissingDocuments, scenario === "duplicate-invoice" ? 2 : 1);
+    assert.equal(dashboardDetailRows(result, "cost-missing", result.from, result.to).length, result.current.salesCostMissingDocuments);
+  });
+}
+
+test("Cancellation becomes effective only once its credit note is posted, retaining original dates", async () => {
+  const { invoice, credit, lines } = cancelledSaleFixture();
+  lines[1].accounting_journal_entries.entry_date = "2026-09-08";
+  const result = await build([invoice, credit], lines, { includeDetails: true });
+  assert.equal(result.detail.sales.find(d => d.id === invoice.id).costCancellation.effectiveOn, "2026-09-08");
+  assert.equal(dashboardDetailRows(result, "cost-missing", "2026-01-01", "2026-08-31").length, 1);
+  assert.equal(dashboardDetailRows(result, "cost-missing", result.from, result.to).length, 0);
+  assert.equal((await build([invoice, credit], lines, { asOf: "2026-08-31" })).current.salesCostMissingDocuments, 1);
+});
+
+test("A cancelled sale with existing cost retains the separate reversal control and booked amounts", async () => {
+  const { invoice, credit, lines } = cancelledSaleFixture();
+  const cost = line(invoice.id, 600, invoice.issued_on, "cost");
+  lines.push(cost, inventoryLine(cost));
+  const result = await build([invoice, credit], lines, { includeDetails: true });
+  assert.equal(result.costCoverage.cancelledWithoutCost, 0);
+  assert.equal(result.current.costs, 600);
+  assert.equal(result.current.creditNoteCostPending, 1);
+  assert.equal(result.costCoverage.salesWithExactCost, 1);
+  assert.equal(dashboardDetailRows(result, "cost-confirmed", result.from, result.to).length, 1);
+});
 
 test("El resumen no calcula rankings mensuales que agoten la CPU del runtime", async () => {
   const d = doc("customer-sale", 1000, "2026-09-08", { entity_id: "entity", counterpart_tax_id: "12345678-9", counterpart_name: "Cliente" });

@@ -27,7 +27,7 @@ import { confirmedCostSourceIds, assertExistingFactoCost } from "./facto-cost-ev
 import { previewFactoCostReturn, costReturnKey } from "./facto-cost-return.ts";
 import type { FactoCostReturnPreview } from "../_shared/facto-cost-return-contract.ts";
 import { factoPostingPreview, assertUnpostedFactoSource, assertFactoPostingSaved } from "./facto-posting-preview.ts";
-import { creditNoteCostReview, creditNoteCostPeriod } from "./credit-note-costs.ts";
+import { creditNoteCostReview, creditNoteCostPeriod, cancelledSalesCostExclusions } from "./credit-note-costs.ts";
 import { customerProfitability } from "./customer-profitability.ts";
 import { customerTaxId, hasCustomerTaxId } from "../_shared/invoice-customers.ts";
 import { readStatementClosings, statementClosingBalance, validatedBankBalance } from "./bank-statement-balance.ts";
@@ -734,9 +734,11 @@ async function buildDashboardAnalytics(
     && String(source.issued_on || "") <= asOf)
     .sort((a, b) => String(a.issued_on).localeCompare(String(b.issued_on)) || String(a.id).localeCompare(String(b.id)));
 
-  const salesEvidence = dashboardSalesEvidence(financialDocuments, ledgerLines,
+  const rawSalesEvidence = dashboardSalesEvidence(financialDocuments, ledgerLines,
     new Set(accounts.filter(account => account.account_type === "income").map(account => String(account.id))), asOf);
   const creditCostReview = creditNoteCostReview(sources, ledgerLines, accounts, asOf);
+  const cancellations = cancelledSalesCostExclusions(sources, creditCostReview, rawSalesEvidence, ledgerLines, accounts);
+  const salesEvidence = rawSalesEvidence.map(row => ({ ...row, ...(cancellations.has(row.id) ? { costCancellation: cancellations.get(row.id)! } : {}) }));
   const creditCostTotals = creditNoteCostPeriod(creditCostReview, yearStart, asOf);
   if (creditCostTotals.creditNoteCostPending) warnings.push(`${creditCostTotals.creditNoteCostPending} notas de credito requieren verificar su costo o reversa en Facto. El costo neto incluye solo las reversas ya contabilizadas; el resultado permanece provisional hasta conciliar estas notas.`);
   const currentSalesDocuments = salesEvidence.filter(source => source.issuedOn >= yearStart);
@@ -786,7 +788,9 @@ async function buildDashboardAnalytics(
   expenseBreakdown.total = current.expenses;
   previousYear = finalizeDashboardTotals(previousYear);
 
-  const costDocuments = currentSalesDocuments.filter(document => !document.creditNote);
+  const cancelledWithoutCost = currentSalesDocuments.filter(document => document.costCancellation && document.costCancellation.effectiveOn <= asOf);
+  const costDocuments = currentSalesDocuments.filter(document => !document.creditNote && !(document.costCancellation && document.costCancellation.effectiveOn <= asOf));
+  if (cancelledWithoutCost.length) warnings.push(`${cancelledWithoutCost.length} ventas anuladas totalmente por notas verificadas se separan del costo nuevo pendiente. Sus ventas, notas y revisiones de reversa se conservan. Documentos: ${cancelledWithoutCost.map(document => document.folio).join(", ")}.`);
   const salesWithExactCost = costDocuments.filter((document) => exactCostSourceIds.has(String(document.id))).length;
   const missingSalesCost = Math.max(0, costDocuments.length - salesWithExactCost);
   if (missingSalesCost > 0) warnings.push("La sincronizacion API de documentos no incluye el Libro Diario. Los costos pendientes en el CRM no equivalen a costo cero en Facto.");
@@ -845,6 +849,7 @@ async function buildDashboardAnalytics(
     },
     costCoverage: {
       totalSalesDocuments: costDocuments.length,
+      cancelledWithoutCost: cancelledWithoutCost.length,
       salesWithExactCost,
       missingSalesCost,
       percentage: costDocuments.length ? (salesWithExactCost / costDocuments.length) * 100 : 0,
