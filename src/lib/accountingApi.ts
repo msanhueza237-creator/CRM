@@ -24,6 +24,12 @@ import type { FactoPostingPreview } from "../../supabase/functions/_shared/facto
 import type { FactoCostReturnInput, FactoCostReturnPreview } from "../../supabase/functions/_shared/facto-cost-return-contract";
 
 type RequestOptions = { method?: "GET" | "POST"; body?: unknown; signal?: AbortSignal };
+import type { ManagementCostInput, ManagementCostReview, ManagementCostPreview } from "../../supabase/functions/_shared/management-cost-contract";
+
+export const getManagementCostReviews = (entityId: string) => accountingRequest<{ reviews: ManagementCostReview[] }>(`management-cost-reviews?entityId=${encodeURIComponent(entityId)}`);
+export const getManagementCostDraft = (entityId: string, sourceId: string) => accountingRequest<{ draft: ManagementCostInput }>(`management-cost-reviews?entityId=${encodeURIComponent(entityId)}&sourceId=${encodeURIComponent(sourceId)}`);
+export const previewManagementCosts = (entityId: string, rows: ManagementCostInput[]) => accountingRequest<{ preview: ManagementCostPreview }>("management-cost-reviews", { method: "POST", body: { entityId, rows, preview: true } });
+export const confirmManagementCosts = (entityId: string, rows: ManagementCostInput[], reviewKey: string) => accountingRequest<{ saved: number; ids: string[]; journalEntriesCreated: number; inventoryMovementsCreated: number; paymentsCreated: number }>("management-cost-reviews", { method: "POST", body: { entityId, rows, reviewKey, confirmed: true } });
 
 async function accountingRequest<T>(route: string, options: RequestOptions = {}): Promise<T> {
   if (!isSupabaseConfigured || !supabase) throw new Error("Conecta Supabase para usar Finanzas y Contabilidad.");

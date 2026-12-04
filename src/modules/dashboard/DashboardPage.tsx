@@ -9,6 +9,7 @@ import { stages, useDashboardOverview } from "./useDashboardOverview";
 import { InventoryOverview } from "./InventoryOverview";
 import { SalesComparison } from "./SalesComparison";
 import { CustomerProfitabilityOverview } from "./CustomerProfitabilityOverview";
+import { ManagementScenario } from "../accounting/ManagementCostsView";
 import "./dashboard.css";
 
 const financial = (view: string) => `/finanzas-contabilidad?view=${view}`;
@@ -149,6 +150,7 @@ export function DashboardPage() {
           {!!result?.creditNoteCostPending && <Result to={detailTo("credit-cost-review")} label="Costos de notas de crédito por verificar" value={`${number(result.creditNoteCostPending)} notas`} detail="Revisar factura y reversa en Facto" />}
           <Result to={detailTo("expenses")} label="Gastos operacionales" value={money(result?.expenses)} /><Result to={detailTo("gross-profit")} label="Margen bruto" value={grossMarginLabel} detail={grossMarginDetail} /><Link className="overview-result-total" to={detailTo("operating-profit")}><span>Resultado operativo contable<br /><small>{hasPendingSales ? "Provisional · base mixta" : "Provisional"}{hasSalesAdjustments ? " · incluye regularizaciones" : ""}{result?.creditNoteCostPending ? " · notas de credito por revisar" : ""}</small></span><strong>{money(result?.operatingProfit)}</strong><ArrowUpRight size={18} /></Link></div>
       </div>
+      <ManagementScenario scenario={result?.managementScenario} />
       <div className="overview-purchases">
         <div className="overview-purchases-totals"><h3>Compras · {periodLabel}</h3>
           <Result to={detailTo("purchases")} label="Compras netas" value={money(purchases.net)} />

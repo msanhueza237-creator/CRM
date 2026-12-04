@@ -8,6 +8,7 @@ import { LoansView } from "./LoansView";
 import { VerifiedFactoCost } from "./VerifiedFactoCost";
 import { FactoPostingReview } from "./FactoPostingReview";
 import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
+import { ManagementCostsView, ManagementScenario } from "./ManagementCostsView";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
 import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from "./checkPortfolio";
 import {
@@ -111,6 +112,7 @@ const views: Array<{ id: AccountingView; label: string; icon: typeof Landmark }>
   { id: "accounts", label: "Plan de cuentas", icon: BookOpenCheck },
   { id: "ledger", label: "Contabilidad", icon: Scale },
   { id: "facto", label: "Fuentes", icon: RefreshCw },
+  { id: "cost-review", label: "Costos de gestion", icon: FileCheck2 },
   { id: "banks", label: "Bancos", icon: Landmark },
   { id: "reconcile", label: "Conciliación", icon: ClipboardCheck },
   { id: "receivables", label: "Por cobrar", icon: CircleDollarSign },
@@ -195,6 +197,7 @@ export function AccountingCenterPage() {
         <>
           {["dashboard", "banks", "facto", "receivables", "payables", "checks"].includes(activeView) ? <AccountingImportStatus data={data} activeView={activeView} busy={busy} runAction={runAction} /> : null}
           {activeView === "dashboard" ? <DashboardView data={data} navigate={navigate} /> : null}
+          {activeView === "cost-review" ? <ManagementCostsView data={data} refresh={refresh} /> : null}
           {activeView === "accounts" ? <AccountsView data={data} busy={busy} runAction={runAction} /> : null}
           {activeView === "ledger" ? <LedgerView data={data} busy={busy} runAction={runAction} /> : null}
           {activeView === "detail" ? <DashboardDetailView data={data} /> : null}
@@ -331,6 +334,7 @@ function DashboardView({ data, navigate }: { data: AccountingBootstrap; navigate
         </div>
       </section>
 
+      <ManagementScenario scenario={result.managementScenario} />
       <section className="accounting-kpi-grid">
         {cards.map((card) => (
           <button key={card.label} className={`accounting-kpi ${card.tone || ""}`} type="button" onClick={() => navigate(card.view)}>

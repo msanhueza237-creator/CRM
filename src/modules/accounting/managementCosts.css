@@ -1,0 +1,35 @@
+.accounting-management-costs { min-width: 0; width: 100%; max-width: 100%; }
+.accounting-management-costs .table-scroll { min-width: 0; max-width: 100%; overflow-x: auto; }
+.accounting-management-costs table { width: 100%; }
+.accounting-management-costs .accounting-panel-heading { flex-wrap: wrap; }
+.accounting-management-scenario { min-width: 0; margin: 24px 0; padding: 20px 0; border-top: 1px solid #ccdcdc; border-bottom: 1px solid #ccdcdc; }
+.accounting-management-scenario h3 { margin: 0 0 8px; font-size: 18px; }
+.accounting-management-scenario .accounting-panel-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; }
+.accounting-management-scenario a { display: inline-flex; align-items: center; gap: 8px; }
+.accounting-management-scenario dl { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; }
+.accounting-management-scenario dt { font-size: 14px; color: #425d61; }
+.accounting-management-scenario dd { margin: 8px 0 0; font-size: 22px; font-weight: 700; }
+.accounting-management-scenario p { color: #775512; font-size: 14px; line-height: 1.5; }
+.accounting-management-costs fieldset { border: 0; padding: 0; margin: 16px 0; min-width: 0; }
+.accounting-management-costs label.ghost-button { position: relative; cursor: pointer; }
+.accounting-management-costs .ghost-button input[type=file] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.accounting-management-costs label.ghost-button:focus-within { outline: 2px solid #087f89; outline-offset: 2px; }
+.accounting-management-search { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 20px 0; }
+.accounting-management-search input { width: 300px; max-width: 100%; min-height: 42px; padding: 9px 12px; border: 1px solid #b5cccf; border-radius: 6px; background: white; font: inherit; }
+.accounting-management-line { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; padding: 16px 0; border-bottom: 1px solid #ccdcdc; }
+.accounting-management-line strong { grid-column: 1 / -1; }
+.accounting-management-line label { display: grid; gap: 6px; min-width: 0; }
+.accounting-management-line input,.accounting-management-line select { min-width: 0; width: 100%; }
+.accounting-management-costs td { max-width: 430px; overflow-wrap: anywhere; }
+.accounting-management-costs td p { margin: 8px 0; }
+.accounting-management-costs details { font-size: 13px; line-height: 1.5; }
+@media (max-width: 720px) { .accounting-management-scenario dl,.accounting-management-line { grid-template-columns: 1fr; } .accounting-management-costs .accounting-heading-actions { width: 100%; flex-wrap: wrap; } }
+@media (max-width: 720px) {
+  .accounting-management-costs table,.accounting-management-costs tbody,.accounting-management-costs tr,.accounting-management-costs td { display: block; width: 100%; min-width: 0; max-width: 100%; }
+  .accounting-management-costs thead { display: none; }
+  .accounting-management-costs tr { padding: 16px 0; border-bottom: 1px solid #ccdcdc; }
+  .accounting-management-costs td { border: 0; padding: 8px 0; white-space: normal; }
+  .accounting-management-costs td::before { content: attr(data-label); display: block; font-size: 12px; color: #425d61; margin-bottom: 5px; }
+  .accounting-management-costs .accounting-heading-actions { flex-direction: column; align-items: stretch; }
+  .accounting-management-search input { width: 100%; }
+}

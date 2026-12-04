@@ -10,6 +10,7 @@ import { confirmedCostSourceIds } from "../supabase/functions/accounting-center/
 import { creditNoteCostReview, creditNoteCostPeriod, cancelledSalesCostExclusions } from "../supabase/functions/accounting-center/credit-note-costs.ts";
 import { customerProfitability } from "../supabase/functions/accounting-center/customer-profitability.ts";
 import { dashboardDetailRows } from "../src/modules/accounting/dashboardNavigation.ts";
+import { managementReadModel, applyManagementNoteReviews, managementScenario } from "../supabase/functions/accounting-center/management-costs.ts";
 
 // Exercise the actual edge calculation with read-only REST fixtures, without starting Deno.
 const source = await readFile(new URL("../supabase/functions/accounting-center/index.ts", import.meta.url), "utf8");
@@ -27,6 +28,7 @@ const inventoryLine = cost => ({ ...cost, account_id: "inventory", debit_clp: co
 
 async function build(documents, lines, { failLedger = false, asOf = "2026-09-09", includeDetails = false } = {}) {
   const selectAllRows = async (_rest, path) => {
+    if (path.startsWith("accounting_management_cost_reviews?")) return [];
     if (path.startsWith("accounting_journal_lines?")) {
       assert.ok(!path.includes("entry_date=gte."), "Historical postings must remain available for identity deduplication");
       if (failLedger) throw new Error("fixture ledger unavailable");
@@ -34,8 +36,8 @@ async function build(documents, lines, { failLedger = false, asOf = "2026-09-09"
     }
     throw new Error(`Unexpected query: ${path}`);
   };
-  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", "dashboardPendingInternationalEvidence", "dashboardPendingPurchaseTotals", "cancelledSalesCostExclusions", `${javascript}\nreturn buildDashboardAnalytics;`)(
-    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals, cancelledSalesCostExclusions);
+  const run = new Function("selectAllRows", "asObject", "numeric", "dashboardSalesEvidence", "dashboardPurchaseEvidence", "dashboardDocumentTotals", "isPostableFactoDocument", "dashboardSalesPeriodBridge", "confirmedCostSourceIds", "creditNoteCostReview", "creditNoteCostPeriod", "dashboardSalesComparison", "previousSalesCutoff", "customerProfitability", "dashboardPendingInternationalEvidence", "dashboardPendingPurchaseTotals", "cancelledSalesCostExclusions", "managementReadModel", "applyManagementNoteReviews", "managementScenario", `${javascript}\nreturn buildDashboardAnalytics;`)(
+    selectAllRows, value => value && typeof value === "object" ? value : {}, value => Number(value) || 0, dashboardSalesEvidence, dashboardPurchaseEvidence, dashboardDocumentTotals, isPostableFactoDocument, dashboardSalesPeriodBridge, confirmedCostSourceIds, creditNoteCostReview, creditNoteCostPeriod, dashboardSalesComparison, previousSalesCutoff, customerProfitability, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals, cancelledSalesCostExclusions, managementReadModel, applyManagementNoteReviews, managementScenario);
   return run({}, "entity", asOf, documents, accounts, includeDetails);
 }
 

@@ -29,6 +29,7 @@ import { previewFactoCostReturn, costReturnKey } from "./facto-cost-return.ts";
 import type { FactoCostReturnPreview } from "../_shared/facto-cost-return-contract.ts";
 import { factoPostingPreview, assertUnpostedFactoSource, assertFactoPostingSaved } from "./facto-posting-preview.ts";
 import { creditNoteCostReview, creditNoteCostPeriod, cancelledSalesCostExclusions } from "./credit-note-costs.ts";
+import { canonicalReview, managementDraft, managementSourceSnapshot, latestManagementReviews, validateManagementInput, sourceHasCostMovement, managementReadModel, applyManagementNoteReviews, managementScenario } from "./management-costs.ts";
 import { customerProfitability } from "./customer-profitability.ts";
 import { customerTaxId, hasCustomerTaxId } from "../_shared/invoice-customers.ts";
 import { readStatementClosings, statementClosingBalance, validatedBankBalance } from "./bank-statement-balance.ts";
@@ -119,6 +120,11 @@ Deno.serve(async (request) => {
     if (route === "facto/cost-entry" && request.method === "POST") {
       requirePermission(profile, "post");
       return json(await postFactoCostEntry(rest, profile, requestId, await readJson(request)), 200, request);
+    }
+    if (route === "management-cost-reviews" && ["GET", "POST"].includes(request.method)) {
+      requirePermission(profile, request.method === "GET" ? "view" : "post");
+      const payload = request.method === "GET" ? { entityId: new URL(request.url).searchParams.get("entityId"), sourceId: new URL(request.url).searchParams.get("sourceId") } : await readJson(request);
+      return json(await reviewManagementCosts(rest, profile, requestId, payload, request.method === "GET"), 200, request);
     }
     if (route === "facto/cost-return-review" && request.method === "POST") {
       requirePermission(profile, "post");
@@ -738,6 +744,21 @@ async function buildDashboardAnalytics(
   const rawSalesEvidence = dashboardSalesEvidence(financialDocuments, ledgerLines,
     new Set(accounts.filter(account => account.account_type === "income").map(account => String(account.id))), asOf);
   const creditCostReview = creditNoteCostReview(sources, ledgerLines, accounts, asOf);
+  let managementAvailable = !ledgerReadFailed;
+  let managementReviews: ReturnType<typeof managementReadModel> = [];
+  try {
+    const records = await selectAllRows(rest, `accounting_management_cost_reviews?select=*&entity_id=eq.${entityId}&order=source_document_id.asc,revision.desc`);
+    const reviewedIds = [...new Set(records.map(r => String(r.source_document_id)))];
+    const managementLines: JsonRecord[] = [];
+    for (let offset = 0; offset < reviewedIds.length; offset += 100) {
+      managementLines.push(...await selectAllRows(rest, `accounting_journal_lines?select=id,account_id,debit_clp,credit_clp,accounting_journal_entries!inner(id,source_document_id,entity_id,status)&accounting_journal_entries.entity_id=eq.${entityId}&accounting_journal_entries.source_document_id=in.(${reviewedIds.slice(offset, offset + 100).join(",")})&order=id.asc`));
+    }
+    managementReviews = managementReadModel(records, sources, managementLines, accounts);
+    if (!ledgerReadFailed) applyManagementNoteReviews(creditCostReview, managementReviews);
+  } catch {
+    managementAvailable = false;
+    warnings.push("No se pudo leer la revision de costos de gestion. El escenario estimado no esta disponible; no se sustituye por cero.");
+  }
   const cancellations = cancelledSalesCostExclusions(sources, creditCostReview, rawSalesEvidence, ledgerLines, accounts);
   const salesEvidence = rawSalesEvidence.map(row => ({ ...row, ...(cancellations.has(row.id) ? { costCancellation: cancellations.get(row.id)! } : {}) }));
   const creditCostTotals = creditNoteCostPeriod(creditCostReview, yearStart, asOf);
@@ -798,6 +819,7 @@ async function buildDashboardAnalytics(
   if (current.sales > 0 && current.costs <= 0) warnings.push("Hay ventas registradas, pero todavía no existe costo de ventas contabilizado para el período.");
 
   const hasPurchaseEvidence = purchaseDocuments.length > 0 || pendingInternationalPurchaseDocuments.length > 0;
+  for (const month of monthly) Object.assign(month, { managementScenario: managementScenario(managementReviews, month.from, month.to, month, managementAvailable) });
   const available = relevantLedgerLines > 0 || currentSalesDocuments.length > 0 || hasPurchaseEvidence;
   const basis = usedDocumentarySales
     ? (relevantLedgerLines > 0 ? "mixed" : "documentary")
@@ -832,6 +854,7 @@ async function buildDashboardAnalytics(
     salesAdjustments,
     creditCostReview,
     current: { ...current,
+      managementScenario: managementScenario(managementReviews, yearStart, asOf, { ...current, salesCostMissingDocuments: missingSalesCost, creditNoteCostPending: creditCostTotals.creditNoteCostPending }, managementAvailable),
       ...creditCostTotals,
       ...dashboardSalesPeriodBridge(salesEvidence, yearStart, asOf, current.sales, exactCostSourceIds),
       ...dashboardDocumentTotals(purchaseDocuments, recognizedSalesDocuments),
@@ -856,6 +879,58 @@ async function buildDashboardAnalytics(
       percentage: costDocuments.length ? (salesWithExactCost / costDocuments.length) * 100 : 0,
     },
   };
+}
+
+async function reviewManagementCosts(rest: RestClient, profile: Profile, requestId: string, input: JsonRecord, listOnly: boolean) {
+  const entityId = requiredUuid(input.entityId);
+  const today = accountingToday();
+  if (listOnly && input.sourceId) {
+    const source = (await selectRows(rest, `accounting_source_document_summaries?select=*&entity_id=eq.${entityId}&id=eq.${requiredUuid(input.sourceId)}&source_type=eq.FACTO&document_type=like.sales_*&issued_on=lte.${today}&limit=1`))[0];
+    if (!source) throw new HttpError(404, "Documento no disponible.");
+    try { return { draft: managementDraft(source) }; }
+    catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "Detalle incompleto."); }
+  }
+  const [documents, accounts, lines, records] = await Promise.all([
+    readSourceDocumentSummaries(path => selectRows(rest, path), entityId, today),
+    selectAllRows(rest, `accounting_accounts?select=*&entity_id=eq.${entityId}&order=id.asc`),
+    selectAllRows(rest, `accounting_journal_lines?select=id,account_id,debit_clp,credit_clp,accounting_journal_entries!inner(id,source_document_id,entity_id,entry_date,status)&accounting_journal_entries.entity_id=eq.${entityId}&order=id.asc`),
+    selectAllRows(rest, `accounting_management_cost_reviews?select=*&entity_id=eq.${entityId}&order=source_document_id.asc,revision.desc`),
+  ]);
+  if (listOnly) return { reviews: managementReadModel(records, documents, lines, accounts) };
+  if (!Array.isArray(input.rows) || !input.rows.length || input.rows.length > 50) throw new HttpError(400, "Selecciona de 1 a 50 revisiones.");
+  const rows = input.rows.map(asObject), ids = rows.map(r => requiredUuid(r.sourceDocumentId));
+  if (new Set(ids).size !== ids.length) throw new HttpError(400, "Hay documentos repetidos en la propuesta.");
+  const noteReviews = creditNoteCostReview(documents, lines, accounts, today);
+  const previous = latestManagementReviews(records);
+  let prepared;
+  try {
+    prepared = rows.map(row => {
+      const source = documents.find(d => d.id === row.sourceDocumentId);
+      if (!source || String(source.issued_on) > today) throw new Error("No se encontro un documento vigente de esta empresa.");
+      if (sourceHasCostMovement(String(source.id), lines, accounts)) throw new Error(`Documento ${source.folio}: tiene costo, borrador o reversa. No se registrara una estimacion o clasificacion incompatible.`);
+      const noteReview = noteReviews.find(r => r.id === source.id);
+      const payload = validateManagementInput(row, source, noteReview);
+      if (payload.kind === "estimate" && noteReviews.some(r => r.invoiceId === source.id)) throw new Error(`Documento ${source.folio}: sus notas de credito requieren revision conjunta antes de estimar.`);
+      const related = payload.kind === "estimate" ? null : documents.find(d => d.id === noteReview?.invoiceId)!;
+      return { payload, sourceSnapshot: managementSourceSnapshot(source), relatedId: related?.id ?? null,
+        relatedSnapshot: related ? managementSourceSnapshot(related) : null,
+        expectedRevision: Number(previous.find(r => r.source_document_id === source.id)?.revision || 0) };
+    });
+  } catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "La propuesta requiere revision."); }
+  const reviewKey = await sha256Text(canonicalReview({ entityId, prepared }));
+  const previewRecords = prepared.map(r => ({ id: "", source_document_id: r.payload.sourceDocumentId, related_source_id: r.relatedId,
+    revision: r.expectedRevision + 1, created_at: "", payload: r.payload, source_snapshot: r.sourceSnapshot, related_snapshot: r.relatedSnapshot }));
+  const preview = { rows: managementReadModel(previewRecords, documents, lines, accounts),
+    totalEstimatedClp: prepared.reduce((sum, row) => sum + (row.payload.amountClp || 0), 0), reviewKey };
+  if (input.preview === true) return { preview };
+  if (input.confirmed !== true || input.reviewKey !== reviewKey) throw new HttpError(409, "La propuesta cambio. Previsualiza y confirma nuevamente; no se guardaron revisiones.");
+  try {
+    return await rpc(rest, "accounting_save_management_cost_reviews", { p_entity_id: entityId, p_rows: prepared,
+      p_actor_id: profile.id, p_correlation_id: requestIdToUuid(requestId) });
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("management_review_")) throw new HttpError(409, "No se guardo el lote: cambio un documento, una revision o su costo. Actualiza y revisa antes de repetir.");
+    throw error;
+  }
 }
 
 async function createAccount(rest: RestClient, profile: Profile, payload: JsonRecord, requestId: string) {

@@ -1,5 +1,5 @@
 export type AccountingRole = "administrador" | "finanzas" | "vendedor" | "visualizador";
-export type AccountingView = "dashboard" | "detail" | "accounts" | "ledger" | "facto" | "banks" | "reconcile" | "receivables" | "payables" | "checks" | "loans" | "periods" | "reports" | "controls";
+export type AccountingView = "dashboard" | "detail" | "accounts" | "ledger" | "facto" | "banks" | "reconcile" | "receivables" | "payables" | "checks" | "loans" | "periods" | "reports" | "controls" | "cost-review";
 
 export interface AccountingEntity {
   id: string;
@@ -433,6 +433,7 @@ export interface AccountingSummary {
 }
 
 export interface AccountingDashboardTotals {
+  managementScenario?: import("../../supabase/functions/_shared/management-cost-contract").ManagementCostScenario;
   sales: number;
   salesLedger?: number;
   salesPending?: number;
