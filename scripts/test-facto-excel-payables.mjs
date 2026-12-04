@@ -4,6 +4,7 @@ import ts from 'typescript';
 import * as XLSX from 'xlsx';
 import { bankMoney, bankIsoDate } from '../supabase/functions/accounting-center/bank-normalizers.ts';
 import { isPostableFactoDocument } from '../supabase/functions/accounting-center/facto-document-policy.ts';
+import { verifiedUnpaidFormat } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 
 function loadFunctions(source, context, names) {
   const tree = ts.createSourceFile('test.ts', source, ts.ScriptTarget.Latest, true);
@@ -83,7 +84,7 @@ assert.equal(general.rows[0].data.tax_clp, null, 'aggregate taxes must not be in
 
 const edgeSource = await readFile('supabase/functions/accounting-center/index.ts', 'utf8');
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
-const helpers = loadFunctions(edgeSource, { HttpError }, ['findFactoSourceDocument', 'normalizeDocumentNumber', 'normalizeTaxForMatch', 'normalizeText']);
+const helpers = loadFunctions(edgeSource, { HttpError, verifiedUnpaidFormat }, ['findFactoSourceDocument', 'normalizeDocumentNumber', 'normalizeTaxForMatch', 'normalizeText']);
 const documents = [
   { id: 'sale', folio: '1557', document_type: 'sales_invoice', counterpart_tax_id: '771111111', counterpart_name: 'Cliente Uno' },
   { id: 'purchase', folio: '1557', document_type: 'purchase_invoice', counterpart_tax_id: '772222222', counterpart_name: 'Proveedor Uno' },
@@ -131,7 +132,7 @@ const ap = [{ id: 'ap', source_document_id: 'purchase', original_amount_clp: 238
 const writes = [];
 const patches = [];
 const context = {
-  HttpError, ...helpers, isFactoDispatchGuide: parser.isFactoDispatchGuide,
+  HttpError, ...helpers, verifiedUnpaidFormat, isFactoDispatchGuide: parser.isFactoDispatchGuide,
   requiredUuid: x => x, asObject: x => x || {}, numeric: x => Number(x || 0), requestIdToUuid: x => x,
   selectRows: async () => [batch],
   readSourceDocumentSummaries: async () => documents.map(row => ({ ...row, source_type: 'FACTO' })),

@@ -3,8 +3,10 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 import * as XLSX from 'xlsx';
 import { bankMoney, bankIsoDate } from '../supabase/functions/accounting-center/bank-normalizers.ts';
+import { verifiedUnpaidFormat } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 
 function functions(source, context, names) {
+  context = { verifiedUnpaidFormat, ...context };
   const tree = ts.createSourceFile('test.ts', source, ts.ScriptTarget.Latest, true);
   const pieces = tree.statements.filter(n => ts.isFunctionDeclaration(n) && (!names || names.includes(n.name?.text)));
   const code = ts.transpileModule(pieces.map(n => n.getText(tree).replace(/^export /, '')).join('\n'), {

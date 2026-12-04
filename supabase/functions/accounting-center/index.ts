@@ -3,6 +3,7 @@ import { parseBankWorkbook } from "./bank-parsers.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
 import { buildCheckPortfolio } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
+import { verifyGenericUnpaidSources, assertUnpaidRowsMatch, verifiedUnpaidFormat } from "./facto-unpaid-verification.ts";
 import {
   buildSuggestedAllocationPlan,
   rankReconciliationCandidates,
@@ -1755,8 +1756,13 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
   const requestedProfile = requiredText(payload.profile, 80);
   const bytes = await downloadStorage(rest, storagePath);
   const fileHash = await sha256Bytes(bytes);
-  const preview = await parseFactoExcelWorkbook(bytes, requestedProfile);
+  let preview = await parseFactoExcelWorkbook(bytes, requestedProfile);
   const today = new Date().toISOString().slice(0, 10);
+  if (preview.summary.source_format === "facto_generic_documents_v1" && payload.completeReport === true) {
+    const sources = await readSourceDocumentSummaries(path => selectRows(rest, path), entityId);
+    try { preview = verifyGenericUnpaidSources(preview, sources); }
+    catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "No se pudo verificar el reporte completo."); }
+  }
   let portfolioSummary: JsonRecord = {};
   if (preview.profile === "facto_unpaid_documents" && preview.summary.preview_only !== true) {
     if (payload.completeReport !== true) throw new HttpError(400, "Confirma que el reporte de impagos está completo y sin filtros de cliente o proveedor.");
@@ -1794,6 +1800,28 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
   );
   const saved = existingBatch[0];
   if (preview.source_type === "COLLECTIONS" && saved?.status === "previewed") {
+    if (preview.summary.source_format === verifiedUnpaidFormat && asObject(saved.summary).preview_only === true) {
+      const rows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${saved.id}&order=row_number.asc`);
+      if (rows.some(row => row.status !== "new") || rows.length !== Number(saved.row_count)) {
+        throw new HttpError(409, "Este respaldo ya tiene filas procesadas o incompletas. No se reemplazara su revision.");
+      }
+      try { assertUnpaidRowsMatch(preview, rows, true); }
+      catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "El original no coincide con la revision guardada."); }
+      // Keep the original batch, file and fingerprints. The read-only policy stays
+      // in place until every row has been verified; a failed upgrade can be retried.
+      await patchRows(rest, "accounting_import_batches", `id=eq.${saved.id}&status=eq.previewed`, {
+        summary: { ...asObject(saved.summary), preview_only: true },
+      });
+      for (const row of preview.rows) {
+        await patchRows(rest, "accounting_import_rows", `batch_id=eq.${saved.id}&row_number=eq.${row.row_number}&status=eq.new`, {
+          normalized_data: { kind: row.kind, ...row.data },
+        });
+      }
+      await patchRows(rest, "accounting_import_batches", `id=eq.${saved.id}&status=eq.previewed`, {
+        summary: { ...preview.summary, ...portfolioSummary, warnings: preview.warnings,
+          evidence_kind: "facto_excel", source_verified_by: profile.id, source_verified_at: new Date().toISOString() },
+      });
+    }
     return await getFactoExcelPreview(rest, String(saved.id));
   }
   if (preview.source_type === "CHECKS" && saved?.status === "previewed" && asObject(saved.summary).checks_total !== undefined) {
@@ -1830,7 +1858,8 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
     new_count: valid.length,
     duplicate_count: duplicates.length,
     error_count: invalid.length,
-    summary: { ...preview.summary, ...portfolioSummary, warnings: preview.warnings, evidence_kind: "facto_excel" },
+    summary: { ...preview.summary, ...portfolioSummary, warnings: preview.warnings, evidence_kind: "facto_excel",
+      ...(preview.summary.source_format === verifiedUnpaidFormat ? { source_verified_by: profile.id, source_verified_at: new Date().toISOString() } : {}) },
     imported_by: profile.id,
   }]))[0];
   await insertRows(rest, "accounting_import_rows", preview.rows.map((row) => ({
@@ -1848,6 +1877,35 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
     summary: { total: preview.rows.length, new: valid.length, duplicates: duplicates.length, errors: invalid.length, ...preview.summary, ...portfolioSummary },
     rows: preview.rows,
   };
+}
+
+async function revalidateVerifiedUnpaidBatch(rest: RestClient, batch: JsonRecord, rows: JsonRecord[], sources: JsonRecord[]) {
+  const summary = asObject(batch.summary);
+  if (summary.source_format !== verifiedUnpaidFormat || summary.preview_only !== false
+    || summary.portfolio_complete !== true || summary.evidence_sha256 !== batch.file_hash
+    || rows.length !== Number(batch.row_count) || Number(batch.error_count) !== 0) {
+    throw new HttpError(409, "La validacion documental de este reporte esta incompleta.");
+  }
+  const from = requiredDate(summary.coverage_from);
+  const to = requiredDate(summary.coverage_to);
+  if (from > to || to > accountingToday()) throw new HttpError(409, "El periodo del reporte no es valido.");
+  const bytes = await downloadStorage(rest, requiredText(batch.storage_path, 800));
+  if (await sha256Bytes(bytes) !== batch.file_hash) throw new HttpError(409, "El archivo original cambio desde la previsualizacion.");
+  let original = await parseFactoExcelWorkbook(bytes, "facto_unpaid_documents");
+  try {
+    original = verifyGenericUnpaidSources(original, sources);
+    assertUnpaidRowsMatch(original, rows);
+  } catch (error) {
+    throw new HttpError(409, error instanceof Error ? error.message : "La evidencia ya no coincide con la previsualizacion.");
+  }
+  if (original.rows.some(row => String(row.data.issued_on) < from || String(row.data.issued_on) > to)) {
+    throw new HttpError(409, "El original contiene documentos fuera del periodo confirmado.");
+  }
+  for (const key of ["receivables_documents", "payables_documents", "receivables_total_clp", "payables_total_clp", "source_verified_documents"]) {
+    if (!Number.isFinite(Number(summary[key])) || Math.abs(Number(summary[key]) - Number(original.summary[key])) > 0.011) {
+      throw new HttpError(409, "El resumen guardado no cuadra con el Excel original.");
+    }
+  }
 }
 
 async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: string, payload: JsonRecord) {
@@ -1880,6 +1938,10 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   }
   const sourceDocuments = (await readSourceDocumentSummaries((path) => selectRows(rest, path), entityId))
     .filter((row) => row.source_type === "FACTO");
+  if (collection && (asObject(batch.summary).source_format === verifiedUnpaidFormat
+    || importRows.some(row => asObject(row.normalized_data).source_format === verifiedUnpaidFormat))) {
+    await revalidateVerifiedUnpaidBatch(rest, batch, importRows, sourceDocuments);
+  }
   const receivables = await selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entityId}`);
   const payables = await selectAllRows(rest, `accounting_payables?select=*&entity_id=eq.${entityId}`);
   const batchSummary = asObject(batch.summary);
@@ -1899,6 +1961,15 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
 
   if (String(batch.source_type) === "COLLECTIONS") {
     if (importRows.length !== Number(batch.row_count)) throw new HttpError(409, "El respaldo no contiene todas las filas del Excel. No se actualizarán los saldos.");
+    if (batchSummary.source_format === verifiedUnpaidFormat) {
+      const represented = new Set(importRows.map(row => String(asObject(row.normalized_data).verified_source_document_id)));
+      const coveredSources = new Set(sourceDocuments.filter(source => String(source.issued_on) >= String(batchSummary.coverage_from)
+        && String(source.issued_on) <= portfolioAsOf).map(source => String(source.id)));
+      const newerAbsent = [...receivables, ...payables].some(target => coveredSources.has(String(target.source_document_id))
+        && !represented.has(String(target.source_document_id)) && target.reported_source_batch_id !== batchId
+        && String(target.reported_at || "") > String(batch.created_at || "9999"));
+      if (newerAbsent) throw new HttpError(409, "Hay saldos ausentes actualizados despues de este archivo. Revisa un reporte nuevo antes de confirmar.");
+    }
     // Old previews may include guide amounts in their approved debt totals.
     if (importRows.some((row) => {
       const data = asObject(row.normalized_data);
@@ -2046,12 +2117,20 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
         throw new HttpError(409, `El detalle ${kind === "payables" ? "por pagar" : "por cobrar"} no cuadra con el Excel. No se cerraron documentos ausentes.`);
       }
     }
+    // The existing snapshot RPC must not turn protected or non-debt documents
+    // into paid invoices merely because they are absent from an unpaid report.
+    const preserveIds = (targets: JsonRecord[]) => batchSummary.source_format !== verifiedUnpaidFormat ? [] : targets.filter(target => {
+      const source = sourceDocuments.find(source => source.id === target.source_document_id);
+      return ["voided", "written_off"].includes(String(target.status)) || source?.status === "voided"
+        || String(source?.document_type || "").endsWith("_credit_note")
+        || isFactoDispatchGuide(source?.document_type, asObject(source?.raw_payload).document_type_label);
+    }).map(target => String(target.id));
     const closed = asObject(await rpc(rest, "accounting_apply_facto_outstanding_snapshot", {
       p_entity_id: entityId,
       p_batch_id: batchId,
       p_as_of: portfolioAsOf,
-      p_receivable_ids: [...outstandingReceivableIds],
-      p_payable_ids: [...outstandingPayableIds],
+      p_receivable_ids: [...new Set([...outstandingReceivableIds, ...preserveIds(receivables)])],
+      p_payable_ids: [...new Set([...outstandingPayableIds, ...preserveIds(payables)])],
     }));
     const published = batchSummary.receivables_complete === false || numeric(batchSummary.receivables_documents) === 0 ? {} : await publishFactoExcelReceivablesSnapshot(
       rest,
@@ -4633,6 +4712,9 @@ async function applyFactoCurrentState(rest: RestClient, profile: Profile, payloa
     : `accounting_import_batches?select=*&entity_id=eq.${entityId}&source_type=eq.COLLECTIONS&import_profile=eq.facto_unpaid_documents&status=eq.imported&order=created_at.desc&limit=1`;
   const batch = (await selectRows(rest, batchPath))[0];
   if (!batch) throw new HttpError(404, "No existe una foto importada de documentos impagos Facto.");
+  if (asObject(batch.summary).source_format === verifiedUnpaidFormat) {
+    throw new HttpError(409, "Este reporte verificado actualiza solo saldos informados. No autoriza ajustes al Libro Diario.");
+  }
   if (String(batch.source_type) !== "COLLECTIONS" || String(batch.import_profile) !== "facto_unpaid_documents") {
     throw new HttpError(400, "El respaldo seleccionado no corresponde a documentos impagos Facto.");
   }
@@ -5026,6 +5108,11 @@ function accountingLineBankTransactionId(line: JsonRecord) {
 
 
 function findFactoSourceDocument(documents: JsonRecord[], data: JsonRecord) {
+  if (data.source_format === verifiedUnpaidFormat) {
+    const source = documents.find(row => row.id === data.verified_source_document_id);
+    if (!source) throw new HttpError(409, "El documento verificado ya no esta disponible. Revisa nuevamente el reporte.");
+    return source;
+  }
   const folio = normalizeDocumentNumber(data.document_number || data.source_document_number);
   if (!folio) return null;
   const documentType = String(data.document_type || "");

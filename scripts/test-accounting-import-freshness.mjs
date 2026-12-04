@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import ts from 'typescript';
+import { verifiedUnpaidFormat } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 import { LatestReadQueue } from '../src/modules/accounting/latestReadQueue.ts';
 import { analyzeFactoReceivablesSnapshot, isVerifiedFactoReceivableBalanceSource } from '../supabase/functions/accounting-center/facto-receivables.ts';
 import { readStatementClosings, statementClosingBalance, validatedBankBalance } from '../supabase/functions/accounting-center/bank-statement-balance.ts';
@@ -15,7 +16,7 @@ function load(names, context = {}) {
   return new Function(...Object.keys(context), `${code};return {${names.join(',')}}`)(...Object.values(context));
 }
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
-const base = { HttpError, asObject: x => x || {}, numeric: x => Number(x || 0), requiredUuid: x => x, readStatementClosings, statementClosingBalance, validatedBankBalance };
+const base = { HttpError, verifiedUnpaidFormat, asObject: x => x || {}, numeric: x => Number(x || 0), requiredUuid: x => x, readStatementClosings, statementClosingBalance, validatedBankBalance };
 const helpers = load(['dateTimeValue', 'normalizeText', 'bankRealitySequence', 'isFactoSnapshotCurrent'], base);
 test('Excel confirmation uses bounded document pages instead of loading all electronic attachments', () => {
   const tree = ts.createSourceFile('test.ts', source, ts.ScriptTarget.Latest, true);
