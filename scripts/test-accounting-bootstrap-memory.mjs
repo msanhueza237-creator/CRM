@@ -13,7 +13,7 @@ const header = { document_id: 695, document_type_id: 57, received_issued_flag: 0
   references: [{ reference_number: 1547, reference_date: "2026-08-18" }] };
 
 test("Small pages preserve every document, identity and financial evidence without mutating originals", async () => {
-  const original = Array.from({ length: 70 }, (_, index) => ({ ...base, id: String(index), raw_payload: {
+  const original = Array.from({ length: 270 }, (_, index) => ({ ...base, id: String(index), raw_payload: {
     electronic_document: { pdf: "large PDF", xml: "large XML" },
     header, data: { document: { header, electronic_document: "nested XML" } },
     details: [{ quantity: 3, net_amount: 100 }],
@@ -23,15 +23,16 @@ test("Small pages preserve every document, identity and financial evidence witho
   const offsets = [];
   const result = await readSourceDocumentSummaries(async path => {
     const query = new URLSearchParams(path.split("?")[1]);
+    assert.ok(path.startsWith("accounting_source_document_summaries?"));
     assert.equal(query.get("entity_id"), "eq.entity");
     assert.equal(query.get("order"), "issued_on.desc.nullslast,id.asc");
-    assert.equal(query.get("limit"), "25");
+    assert.equal(query.get("limit"), "100");
     const offset = Number(query.get("offset"));
     offsets.push(offset);
-    return original.slice(offset, offset + 25);
+    return original.slice(offset, offset + 100);
   }, "entity");
-  assert.deepEqual(offsets, [0, 25, 50]);
-  assert.equal(result.length, 70);
+  assert.deepEqual(offsets, [0, 100, 200]);
+  assert.equal(result.length, 270);
   assert.equal(JSON.stringify(original), before);
   for (let index = 0; index < result.length; index++) {
     const row = result[index];
@@ -51,7 +52,7 @@ test("Incomplete pages fail closed instead of returning a partial financial snap
   let calls = 0;
   await assert.rejects(readSourceDocumentSummaries(async () => {
     if (++calls === 2) throw new Error("source unavailable");
-    return Array.from({ length: 25 }, () => ({ ...base }));
+    return Array.from({ length: 100 }, () => ({ ...base }));
   }, "entity"), /source unavailable/);
   assert.deepEqual(await readSourceDocumentSummaries(async () => [], "entity"), []);
 });

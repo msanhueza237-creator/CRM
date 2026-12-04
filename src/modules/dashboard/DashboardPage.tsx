@@ -80,6 +80,7 @@ export function DashboardPage() {
       <div className="overview-actions"><button type="button" className="overview-icon" title="Actualizar panorama" aria-label="Actualizar panorama" disabled={loading} onClick={() => void refresh()}><RefreshCw size={19} className={loading ? "spin" : ""} /></button><Link className="overview-primary" to="/copiloto"><Sparkles size={18} /> Consultar al Copiloto</Link></div>
     </header>
     {data.warnings.length > 0 && <div className="overview-warning" role="status"><AlertTriangle size={19} /><div><strong>Lectura parcial</strong><p>{data.warnings.join(" ")}</p></div></div>}
+    {data.financeStale && data.financeReadAt && <p className="overview-data-note" role="status">Última lectura financiera correcta: {new Date(data.financeReadAt).toLocaleString("es-CL", { timeZone: "America/Santiago" })} · Actualización pendiente</p>}
     <nav className="overview-modules" aria-label="Módulos del negocio">
       {financeAccess && <Module to={financial("dashboard")} icon={Landmark} title="Finanzas" detail="Cartera, bancos y resultados" />}
       {admin && <Module to="/comercio-exterior" icon={Ship} title="Comercio exterior" detail="Importaciones y costos" />}

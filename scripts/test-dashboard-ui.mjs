@@ -84,7 +84,7 @@ try {
     const user = { id: "22222222-2222-4222-8222-222222222222", email: "qa@example.invalid", aud: "authenticated", role: "authenticated", user_metadata: { full_name: "Prueba", role } };
     const payload = Buffer.from(JSON.stringify({ sub: user.id, role: "authenticated", exp: Math.floor(Date.now() / 1000) + 86400 })).toString("base64url");
     await context.addInitScript(({ key, user, payload }) => localStorage.setItem(key, JSON.stringify({ access_token: `eyJhbGciOiJIUzI1NiJ9.${payload}.fixture`, refresh_token: "fixture", expires_at: Math.floor(Date.now() / 1000) + 86400, expires_in: 86400, token_type: "bearer", user })), { key: `sb-${new URL(url).hostname.split(".")[0]}-auth-token`, user, payload });
-    let failed = false, suppressed = false, financeRequests = 0, tradeRequests = 0, fixtureMode = "complete", marginOverride = null;
+    let failed = false, failureStatus = 503, suppressed = false, financeRequests = 0, tradeRequests = 0, fixtureMode = "complete", marginOverride = null;
     const financeWrites = [], inventoryReads = [];
     let inventoryFailed = false;
     const inventoryRows = Array.from({ length: 52 }, (_, i) => ({ sku: `ST-${i + 1}`, name: `Bomba de vacío profesional de doble etapa ${i + 1}`, brand: i < 26 ? "Super Stars" : "Otra",
@@ -125,7 +125,7 @@ try {
       }
       if (u.pathname.endsWith("/summary")) {
         financeRequests++;
-        if (failed) return route.fulfill({ status: 503, headers, body: '{"error":"Unavailable"}' });
+        if (failed) return route.fulfill({ status: failureStatus, headers, body: '{"error":"Unavailable"}' });
         body = { summary: { ...summary, receivables_suppressed: suppressed }, dashboard: { available: true, year: 2026, from: "2026-01-01", to: "2026-09-09", basis: "mixed", warnings: [], current: fixtureTotals({ ...totals, salesLedger: totals.sales - 149421, salesPending: 149421, salesPendingDocuments: 1 }), monthly: monthly.map(fixtureTotals), purchaseDocuments: fixtureMode === "legacy" ? undefined : fixtureMode === "empty" ? [] : purchaseDocuments, latestSales: [{ id: "1557", folio: "1557", issuedOn: "2026-09-08", netClp: 149421, posted: false }], costCoverage: { salesWithExactCost: 112, totalSalesDocuments: 163 } }, factoFreshness: { stale: false } };
         if (fixtureMode === "complete") body.dashboard.salesAdjustments = [{ id: "nc72", folio: "72", issuedOn: "2026-01-20", recognizedOn: "2026-09-09", netClp: -310640 }];
         if (fixtureMode === "pending-imports") {
@@ -444,10 +444,29 @@ try {
       await page.getByText("En revisión", { exact: true }).waitFor();
       failed = true; await page.getByRole("button", { name: "Actualizar panorama" }).click();
       await page.getByText("Lectura parcial", { exact: true }).waitFor();
+      await page.getByText(/Última lectura financiera correcta:/).waitFor();
+      assert.match(await page.locator(".overview-warning").innerText(), /última lectura correcta/);
+      assert.match(await page.locator(".overview-kpis").innerText(), /En revisión/);
+      assert.equal(await financialRow(page, "Margen bruto").locator("strong").innerText(), "41,9%");
+      await assertLayout(page, "stale-finance");
+      await page.screenshot({ path: `outputs/dashboard/finance-stale-${role}.png` });
+      failed = false; await page.getByRole("button", { name: "Actualizar panorama" }).click();
+      await page.getByText(/Última lectura financiera correcta:/).waitFor({ state: "hidden" });
+      assert.equal(await page.locator(".overview-warning").count(), 0);
+      failed = true; failureStatus = 403;
+      const beforeDenied = financeRequests;
+      await page.getByRole("button", { name: "Actualizar panorama" }).click();
+      await page.getByText("Tu usuario no tiene acceso a Finanzas.", { exact: true }).waitFor();
+      assert.equal(financeRequests, beforeDenied + 1, "permission errors are never retried");
       assert.match(await page.locator(".sales-comparison").innerText(), /Comparación anual no disponible/);
       assert.doesNotMatch(await page.locator(".overview-kpis").innerText(), /11\.287\.934/);
       assert.match(await page.locator(".overview-kpis").innerText(), /No disponible/);
       assert.equal(await financialRow(page, "Margen bruto").locator("strong").innerText(), "No disponible");
+      failureStatus = 503;
+      await page.reload();
+      await page.getByText("Finanzas no disponible; no se sustituyen sus saldos por cero.", { exact: true }).waitFor();
+      assert.equal(await page.getByText(/Última lectura financiera correcta:/).count(), 0);
+      assert.match(await page.locator(".overview-kpis").innerText(), /No disponible/);
       await page.locator('.overview-modules a[href="/copiloto"]').click();
       assert.equal(new URL(page.url()).pathname, "/copiloto");
     }

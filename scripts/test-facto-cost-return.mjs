@@ -80,7 +80,7 @@ function fixture() {
   const deps = { requiredUuid: x => x, HttpError, accountingToday: () => '2026-09-30', previewFactoCostReturn,
     readSourceDocumentSummaries,
     selectRows: async (_, path) => {
-      assert.match(path, /limit=25&offset=0&source_type=eq.FACTO/);
+      assert.match(path, /limit=100&offset=0&source_type=eq.FACTO/);
       return [invoice, note];
     },
     selectAllRows: async (_, path) => path.startsWith('accounting_journal_lines') ? lines
@@ -102,13 +102,13 @@ test('return review pages documents and removes embedded files without losing re
   const docs = await readSourceDocumentSummaries(async path => {
     paths.push(path);
     const row = { ...note, raw_payload: { ...note.raw_payload, electronic_document: { pdf: 'large-file' } } };
-    return path.includes('offset=0') ? Array.from({ length: 25 }, () => row) : [row];
+    return path.includes('offset=0') ? Array.from({ length: 100 }, () => row) : [row];
   }, 'entity', '9999-12-31');
   assert.equal(paths.length, 2);
-  assert.equal(docs.length, 26);
-  assert.match(paths[1], /limit=25&offset=25/);
+  assert.equal(docs.length, 101);
+  assert.match(paths[1], /limit=100&offset=100/);
   assert.ok(docs.every(d => !('electronic_document' in d.raw_payload)));
-  assert.deepEqual(docs[25].raw_payload.header.references, note.raw_payload.header.references);
+  assert.deepEqual(docs[100].raw_payload.header.references, note.raw_payload.header.references);
   assert.match(body, /readSourceDocumentSummaries/);
   assert.doesNotMatch(body, /selectAllRows\(rest, `accounting_source_documents/);
 });

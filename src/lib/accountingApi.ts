@@ -1,4 +1,5 @@
 import { getSupabaseFunctionUrl, isSupabaseConfigured, supabase } from "./supabase";
+import { FinancialReadError, readFinancialSnapshot } from "./financialRead";
 import type {
   AccountingBootstrap,
   AccountingFactoSyncResult,
@@ -28,7 +29,7 @@ async function accountingRequest<T>(route: string, options: RequestOptions = {})
   if (!isSupabaseConfigured || !supabase) throw new Error("Conecta Supabase para usar Finanzas y Contabilidad.");
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
-  if (!token) throw new Error("Tu sesión expiró. Vuelve a iniciar sesión.");
+  if (!token) throw new FinancialReadError("Tu sesión expiró. Vuelve a iniciar sesión.", 401);
   let response: Response;
   try {
     response = await fetch(getSupabaseFunctionUrl("accounting-center", route), {
@@ -39,10 +40,10 @@ async function accountingRequest<T>(route: string, options: RequestOptions = {})
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
     });
   } catch {
-    throw new Error("No se pudo contactar el servicio financiero.");
+    throw new FinancialReadError("No se pudo contactar el servicio financiero.", 0);
   }
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(String(result.error || `El servicio respondió con error ${response.status}.`));
+  if (!response.ok) throw new FinancialReadError(String(result.error || `El servicio respondió con error ${response.status}.`), response.status);
   return result as T;
 }
 
@@ -108,8 +109,14 @@ export function postAccountingLoan(input: LoanPosting) {
   return accountingRequest<LoanPreview>("loans/post", { method: "POST", body: input });
 }
 
-export function getAccountingOverview() {
-  return accountingRequest<Pick<AccountingBootstrap, "summary" | "dashboard" | "bankReality" | "factoFreshness">>("summary");
+export function getAccountingOverview(signal?: AbortSignal) {
+  return readFinancialSnapshot(async attemptSignal => {
+    const result = await accountingRequest<Pick<AccountingBootstrap, "summary" | "dashboard" | "bankReality" | "factoFreshness">>("summary", { signal: attemptSignal });
+    if (!result?.summary || !result?.dashboard || typeof result.summary.as_of !== "string") {
+      throw new FinancialReadError("El resumen financiero recibido no es válido.", 502);
+    }
+    return result;
+  }, signal);
 }
 
 export function getCustomerProfitability(from: string, to: string, signal?: AbortSignal, query = "", offset = 0, cohort = "all") {
