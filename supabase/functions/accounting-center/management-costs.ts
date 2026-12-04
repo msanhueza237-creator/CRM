@@ -102,10 +102,18 @@ export function managementReadModel(records: Row[], documents: Row[], lines: Row
   return latestManagementReviews(records).map(record => {
     const payload = object(record.payload) as unknown as ManagementCostInput, source = sources.get(text(record.source_document_id));
     const related = record.related_source_id ? sources.get(text(record.related_source_id)) : null;
-    const matches = source && !(payload.kind === "estimate" && linkedNotes.has(text(record.source_document_id)))
-      && canonicalReview(managementSourceSnapshot(source)) === canonicalReview(record.source_snapshot)
-      && (!record.related_source_id || related && canonicalReview(managementSourceSnapshot(related)) === canonicalReview(record.related_snapshot));
     const costExists = sourceHasCostMovement(text(record.source_document_id), lines, accounts);
+    const currentSnapshot = source ? managementSourceSnapshot(source) : null;
+    const savedSnapshot = object(record.source_snapshot);
+    // Posting changes the lifecycle status, not the reviewed document's economic facts.
+    const postedCostExists = sourceHasCostMovement(text(record.source_document_id),
+      lines.filter(line => object(line.accounting_journal_entries).status === "posted"), accounts);
+    const sourceMatches = currentSnapshot && (canonicalReview(currentSnapshot) === canonicalReview(savedSnapshot)
+      || postedCostExists && savedSnapshot.status === "validated" && source?.status === "posted"
+        && canonicalReview({ ...currentSnapshot, status: "validated" }) === canonicalReview(savedSnapshot));
+    const matches = source && !(payload.kind === "estimate" && linkedNotes.has(text(record.source_document_id)))
+      && sourceMatches
+      && (!record.related_source_id || related && canonicalReview(managementSourceSnapshot(related)) === canonicalReview(record.related_snapshot));
     const state = !matches ? "stale" : costExists ? "superseded_by_cost" : payload.kind === "undelivered" ? "pending_cost" : "active";
     const detail = state === "stale" ? "El documento cambio; revisar nuevamente. No incluido en el escenario."
       : state === "superseded_by_cost" ? "Hay movimientos contables de costo; no se suma la estimacion."

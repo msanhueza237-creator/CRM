@@ -80,6 +80,23 @@ test('any existing cost state supersedes estimates; revisions and month filters 
   assert.equal(policy.managementScenario([], '2026-01-01','2026-12-31',totals,false).amountClp,null);
 });
 
+test('posting a reviewed note supersedes its review without concealing economic or reference changes', () => {
+  const original = { ...note, status: 'validated' };
+  const p = { ...policy.managementDraft(original), kind: 'undelivered', evidence };
+  const saved = record(p, original);
+  const lines = [{ account_id: accounts[0].id, accounting_journal_entries: { source_document_id: noteId, status: 'posted' } }];
+  const state = (source = note, costLines = lines, related = invoice) => policy.managementReadModel([saved], [related, source], costLines, accounts)[0].state;
+  assert.equal(state(), 'superseded_by_cost');
+  assert.equal(state(note, []), 'stale');
+  for (const status of ['draft', 'validated', 'reversed', 'voided'])
+    assert.equal(state(note, [{ ...lines[0], accounting_journal_entries: { source_document_id: noteId, status } }]), 'stale');
+  for (const change of [{ net_amount: 1 }, { issued_on: '2026-02-04' }, { status: 'voided' },
+    { raw_payload: { header: { ...note.raw_payload.header, references: [] } } }]) assert.equal(state({ ...note, ...change }), 'stale');
+  assert.equal(state(note, lines, { ...invoice, status: 'validated' }), 'stale');
+  const draftSaved = { ...saved, source_snapshot: { ...saved.source_snapshot, status: 'draft' } };
+  assert.equal(policy.managementReadModel([draftSaved], [invoice, note], lines, accounts)[0].state, 'stale');
+});
+
 const source = await readFile(new URL('../supabase/functions/accounting-center/index.ts',import.meta.url),'utf8');
 const compiled=ts.transpileModule(source.slice(source.indexOf('async function reviewManagementCosts('),source.indexOf('async function createAccount(')),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('backend requires current preview, explicit confirmation, distinct documents, authenticated actor', async()=>{
