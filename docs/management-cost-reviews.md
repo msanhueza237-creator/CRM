@@ -8,6 +8,10 @@ receipts or payments, and never modifies Facto.
 
 Migration `20261204180706_accounting_management_cost_reviews.sql` creates one
 append-only, RLS-protected review table and two service-only invoker functions.
+Follow-up `20261204184620_fix_management_review_variable_names.sql` avoids a
+PL/pgSQL name collision with the existing source document `source_id` column.
+The SQL regression test includes that column and verifies the failed batch leaves
+no review rows before applying the correction.
 The existing authenticated `accounting-center` handler enforces the CRM `view`
 permission for reads and `post` for preview/confirmation. The database independently
 checks an active administrator/finance profile. Browser roles cannot access the

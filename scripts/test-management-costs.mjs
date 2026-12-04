@@ -101,13 +101,14 @@ test('backend requires current preview, explicit confirmation, distinct document
 });
 
 const migration=await readFile(new URL('../supabase/migrations/20261204180706_accounting_management_cost_reviews.sql',import.meta.url),'utf8');
+const variableFix=await readFile(new URL('../supabase/migrations/20261204184620_fix_management_review_variable_names.sql',import.meta.url),'utf8');
 test('real SQL migration: access control, snapshots, atomicity, revision concurrency and idempotency',async()=>{
   const db=new PGlite();
   try{
     await db.exec(`create role anon; create role authenticated; create role service_role bypassrls; create schema auth;
       create table auth.users(id uuid primary key); create table profiles(id uuid primary key,active boolean,role text);
       create table accounting_entities(id uuid primary key,active boolean);
-      create table accounting_source_documents(id uuid primary key,entity_id uuid,source_type text,document_type text,external_id text,folio text,
+      create table accounting_source_documents(id uuid primary key,entity_id uuid,source_id text default 'provider-document',source_type text,document_type text,external_id text,folio text,
         counterpart_tax_id text,issued_on date,currency text,exchange_rate numeric,net_amount numeric,exempt_amount numeric,tax_amount numeric,total_amount numeric,total_clp numeric,status text,data_quality text,raw_payload jsonb);
       create table accounting_accounts(id uuid primary key,classification text);
       create table accounting_journal_entries(id uuid primary key,source_document_id uuid);
@@ -122,6 +123,9 @@ test('real SQL migration: access control, snapshots, atomicity, revision concurr
     await db.exec(migration);
     for(const s of [invoice,note]) assert.deepEqual((await db.query('select accounting_management_source_snapshot($1) s',[s.id])).rows[0].s,policy.managementSourceSnapshot(s));
     const call=async rows=>(await db.query('select accounting_save_management_cost_reviews($1,$2::jsonb,$3,$4) result',[entity,JSON.stringify(rows),actor,actor])).rows[0].result;
+    await assert.rejects(()=>call([prepare()]),/source_id.*ambiguous/);
+    assert.equal((await db.query('select count(*)::int n from accounting_management_cost_reviews')).rows[0].n,0);
+    await db.exec(variableFix);
     await db.exec('set role authenticated'); await assert.rejects(()=>call([prepare()]),/permission denied/); await db.exec('reset role');
     const p=prepare();const bad=prepare({...policy.managementDraft(note),evidence},note);bad.sourceSnapshot.net_amount=1;
     await assert.rejects(()=>call([p,bad]),/source_changed/);
