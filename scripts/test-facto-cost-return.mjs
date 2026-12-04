@@ -4,6 +4,8 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 import { previewFactoCostReturn, costReturnKey } from '../supabase/functions/accounting-center/facto-cost-return.ts';
 import { readSourceDocumentSummaries } from '../supabase/functions/accounting-center/source-document-read-model.ts';
+import { managementSourceSnapshot } from '../supabase/functions/accounting-center/management-costs.ts';
+import { originalCostRelatedNotes } from '../supabase/functions/accounting-center/facto-cost-evidence.ts';
 
 const invoice = { id: 'invoice', entity_id: 'entity', source_type: 'FACTO', document_type: 'sales_invoice', folio: '1001', external_id: '900',
   issued_on: '2026-08-27', currency: 'CLP', net_amount: 1000000, tax_amount: 190000, total_clp: 1190000,
@@ -21,6 +23,55 @@ const lines = [
 const periods = [{ id: 'period', entity_id: 'entity', starts_on: '2026-09-01', ends_on: '2026-09-30', status: 'open' }];
 const input = { entityId: 'entity', sourceDocumentId: 'note', amountClp: 140000, evidence: 'Fixture: Libro Diario Facto con devolucion de mercaderia al costo historico comprobado', saleableReturnConfirmed: true };
 const run = (patch = {}) => previewFactoCostReturn(patch.input || input, patch.documents || [invoice, note], patch.lines || lines, patch.accounts || accounts, patch.periods || periods, patch.entries || [], '2026-09-30');
+
+const goods = { line_description: 'Producto de prueba', quantity: '5', unit_price: '200000' };
+const detailedInvoice = { ...invoice, raw_payload: { ...invoice.raw_payload, details: [goods] } };
+const detailedNote = { ...note, raw_payload: { ...note.raw_payload, details: [{ ...goods, quantity: '1' }] } };
+const notDeliveredRecord = { id: 'review', entity_id: 'entity', source_document_id: 'note', related_source_id: 'invoice', revision: 1,
+  source_snapshot: managementSourceSnapshot(detailedNote), related_snapshot: managementSourceSnapshot(detailedInvoice),
+  payload: { sourceDocumentId: 'note', kind: 'undelivered', amountClp: null, lines: [], scope: 'note' } };
+const notDeliveredInput = { ...input, kind: 'undelivered', saleableReturnConfirmed: false, notDeliveredConfirmed: true,
+  historicalAllocationConfirmed: true, historicalUnitCostClp: 140000 };
+const runUndelivered = (patch = {}) => previewFactoCostReturn({ ...notDeliveredInput, ...patch.input }, patch.documents || [detailedInvoice, detailedNote],
+  patch.lines || lines, accounts, periods, patch.entries || [], '2026-09-30', patch.records || [notDeliveredRecord]);
+
+test('undelivered correction requires a current recorded fact and exact single-line unit cost', () => {
+  const preview = runUndelivered();
+  assert.equal(preview.kind, 'undelivered'); assert.equal(preview.amountClp, 140000);
+  assert.deepEqual(preview.unitEvidence, { description: goods.line_description, quantity: 1, unitCostClp: 140000, managementReviewId: 'review', revision: 1 });
+  assert.equal(preview.remainingCost, 560000);
+  for (const input of [{ saleableReturnConfirmed: true }, { notDeliveredConfirmed: false }, { notDeliveredConfirmed: 'true' },
+    { historicalAllocationConfirmed: false }, { historicalUnitCostClp: 140001 }, { historicalUnitCostClp: 0 }, { kind: 'other' }])
+    assert.throws(() => runUndelivered({ input }));
+  assert.throws(() => runUndelivered({ records: [] }), /confirmacion vigente/);
+  assert.throws(() => runUndelivered({ records: [{ ...notDeliveredRecord, payload: { ...notDeliveredRecord.payload, kind: 'price_only' } }] }), /confirmacion vigente/);
+  assert.throws(() => runUndelivered({ records: [{ ...notDeliveredRecord, entity_id: 'other' }] }), /confirmacion vigente/);
+  assert.throws(() => runUndelivered({ records: [{ ...notDeliveredRecord, source_snapshot: {} }] }), /confirmacion vigente/);
+});
+
+test('undelivered correction rejects mismatched lines, quantities, stale evidence and duplicates', () => {
+  for (const details of [[], [goods, goods], [{ ...goods, quantity: '6' }], [{ ...goods, quantity: '0' }], [{ ...goods, line_description: 'Different product', quantity: '1' }]]) {
+    const changed = { ...detailedNote, raw_payload: { ...detailedNote.raw_payload, details } };
+    const record = { ...notDeliveredRecord, source_snapshot: managementSourceSnapshot(changed) };
+    assert.throws(() => runUndelivered({ documents: [detailedInvoice, changed], records: [record] }));
+  }
+  assert.throws(() => runUndelivered({ lines: [...lines, { ...lines[0], accounting_journal_entries: { ...originalEntry, source_document_id: 'note' } }] }));
+  assert.throws(() => runUndelivered({ entries: [{ entity_id: 'entity', idempotency_key: costReturnKey('invoice') }] }));
+  const key = runUndelivered().reviewKey;
+  assert.notEqual(runUndelivered({ records: [{ ...notDeliveredRecord, revision: 2 }] }).reviewKey, key);
+  assert.notEqual(runUndelivered({ input: { evidence: input.evidence + ' updated' } }).reviewKey, key);
+});
+
+test('original invoice cost requires separate-note acknowledgement and blocks cancellations or ambiguity', () => {
+  assert.deepEqual(originalCostRelatedNotes(detailedInvoice, [detailedInvoice], false), []);
+  assert.throws(() => originalCostRelatedNotes(detailedInvoice, [detailedInvoice, detailedNote], false), /solo su costo original/);
+  assert.deepEqual(originalCostRelatedNotes(detailedInvoice, [detailedInvoice, detailedNote], true), ['note']);
+  for (const change of [{ reference_type: 1 }, { document_id: 'different' }, { document_type_taxbureau: 34 }]) {
+    const changed = { ...detailedNote, raw_payload: { ...detailedNote.raw_payload, header: { ...detailedNote.raw_payload.header,
+      references: [{ ...note.raw_payload.header.references[0], ...change }] } } };
+    assert.throws(() => originalCostRelatedNotes(detailedInvoice, [detailedInvoice, changed], true), /conciliacion conjunta/);
+  }
+});
 
 test('partial return retains invoice cost, previews only balanced cost/inventory delta', () => {
   const p = run();

@@ -31,7 +31,7 @@ export function VerifiedFactoCost({ entityId, source, periods, onImported }: Pro
     setBusy(true);
     setError("");
     try {
-      const saved = await importVerifiedFactoCost({ entityId, sourceDocumentId: source.id, amountClp: Number(amount), evidence: evidence.trim() });
+      const saved = await importVerifiedFactoCost({ entityId, sourceDocumentId: source.id, amountClp: Number(amount), evidence: evidence.trim(), originalCostOnlyConfirmed: confirmed });
       if (saved.status !== "posted" || saved.amountClp !== Number(amount) || !saved.entryId) throw new Error("Respuesta incompleta. Revisar el libro antes de repetir la importacion.");
       setResult(saved);
       try { await onImported(); } catch { setError("Costo registrado. No se pudo refrescar la vista; vuelve a cargarla sin repetir el registro."); }
@@ -53,7 +53,7 @@ export function VerifiedFactoCost({ entityId, source, periods, onImported }: Pro
           <label className="wide">Evidencia del Libro Diario<textarea required minLength={20} maxLength={500} rows={4} value={evidence} onChange={event => { setEvidence(event.target.value); setConfirmed(false); }} /></label>
         </div>
         <div className="accounting-balance-check"><span>Fecha contable: {source.issued_on}</span><span>Debe costo: {clp(Number(amount) || 0)}</span><span>Haber inventario: {clp(Number(amount) || 0)}</span></div>
-        <label className="accounting-report-confirmation"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span>Verifique el costo historico y el par costo/inventario en Facto, con esta misma fecha, sin duplicados ni reversas pendientes. No es una estimacion porcentual ni un servicio.</span></label>
+        <label className="accounting-report-confirmation"><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /><span>Verifique el costo original y el par costo/inventario en Facto, con esta misma fecha y sin costo previo ni asientos de costo reversados en CRM. No es una estimacion ni un servicio. Las notas de credito y sus ajustes quedan sujetos a revision separada; este registro no los resuelve.</span></label>
         <button className="primary-button" disabled={!valid || busy} type="submit">{busy ? <LoaderCircle className="spin" size={17} /> : <FileCheck2 size={17} />} {busy ? "Verificando registro..." : "Importar costo verificado"}</button>
       </fieldset>
       {!eligible ? <p className="accounting-local-error">Solo ventas Facto validadas en CLP y periodo abierto. Los servicios, estimaciones y notas de credito requieren revision separada.</p> : null}

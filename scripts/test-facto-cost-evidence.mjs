@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import ts from "typescript";
-import { confirmedCostSourceIds, assertExistingFactoCost } from "../supabase/functions/accounting-center/facto-cost-evidence.ts";
+import { confirmedCostSourceIds, assertExistingFactoCost, originalCostRelatedNotes } from "../supabase/functions/accounting-center/facto-cost-evidence.ts";
 import { assertFactoDocumentNotRejected } from "../supabase/functions/accounting-center/facto-document-policy.ts";
+import { costReturnKey } from "../supabase/functions/accounting-center/facto-cost-return.ts";
 
 const accounts = [{ id: "cost", classification: "cost_of_sales" }, { id: "inventory", classification: "inventory" }, { id: "income", classification: "net_sales" }];
 function pair(amount = 91328, entryId = "entry", status = "posted", date = "2026-09-08") {
@@ -53,8 +54,10 @@ const document = { id: "document", document_type: "sales_invoice", issued_on: "2
 const payload = { entityId: "entity", sourceDocumentId: "document", amountClp: 91328, evidence: "Libro Diario Facto 1557: 5101 contra 1201" };
 function handlerFixture({ existing, existingLines = pair(), otherCost = false, postable = true, savedLines = pair(), sourceDocument = document } = {}) {
   let writes = 0;
+  const captured = { entries: [], audits: [], rpcs: [] };
   const context = {
     requiredUuid: x => x, requiredDate: x => x, optionalText: x => x, HttpError, assertExistingFactoCost, assertFactoDocumentNotRejected,
+    originalCostRelatedNotes, costReturnKey, readSourceDocumentSummaries: async () => [sourceDocument],
     isPostableFactoDocument: () => postable, postingAccount: (map, key) => map.get(key),
     selectRows: async (_, path) => {
       if (path.startsWith("accounting_source_documents?")) return [sourceDocument];
@@ -68,13 +71,35 @@ function handlerFixture({ existing, existingLines = pair(), otherCost = false, p
       }
       throw new Error(`Unexpected query: ${path}`);
     },
-    postAutomatedEntry: async () => { writes++; return { id: "new" }; },
+    postAutomatedEntry: async (_rest, _profile, entry) => { writes++; captured.entries.push(entry); return { id: "new" }; },
     postingLine: (map, key, debit, credit, description) => ({ accountId: map.get(key), debit, credit, description }),
-    periodForDate: () => "period", insertRows: async () => { writes++; }, rpc: async () => {}, requestIdToUuid: x => x,
+    periodForDate: () => "period", insertRows: async (_rest, table, rows) => { writes++; assert.equal(table, 'accounting_audit_events'); captured.audits.push(...rows); },
+    rpc: async (_rest, name) => { captured.rpcs.push(name); }, requestIdToUuid: x => x,
   };
   const run = new Function(...Object.keys(context), `${code}; return postFactoCostEntry;`)(...Object.values(context));
-  return { run: body => run({}, { id: "user" }, "request", body), writes: () => writes };
+  return { run: (body, reviewed) => run({}, { id: "user" }, "request", body, reviewed), writes: () => writes, captured };
 }
+
+test('undelivered posting writes only cost/inventory, with explicit CRM-adjustment audit and no physical return or refund', async () => {
+  const fixture = handlerFixture({ sourceDocument: { ...document, document_type: 'sales_credit_note' }, savedLines: pair(-91328) });
+  const reviewed = { id: 'document', date: '2026-09-08', amountClp: 91328, kind: 'undelivered', invoiceId: 'original',
+    originalCost: 700000, otherReversals: 0, reviewKey: 'reviewed', unitEvidence: { description: 'Product', quantity: 1, unitCostClp: 91328, managementReviewId: 'review', revision: 1 } };
+  await fixture.run(payload, reviewed);
+  assert.equal(fixture.captured.entries.length, 1);
+  const entry = fixture.captured.entries[0];
+  assert.equal(entry.idempotencyKey, costReturnKey('original'));
+  assert.match(entry.description, /Ajuste CRM por no entrega/);
+  assert.equal(entry.sourceDocumentId, 'document'); assert.equal(entry.date, '2026-09-08');
+  assert.deepEqual(entry.lines.map(l => [l.accountId, l.debit, l.credit]), [['inventory',91328,0], ['cost',0,91328]]);
+  assert.ok(entry.lines.every(l => l.metadata.physical_stock_movement === false && l.metadata.policy === 'verified_historical_undelivered_adjustment'));
+  const audit = fixture.captured.audits[0];
+  assert.equal(audit.action, 'facto.undelivered_cost_adjusted');
+  assert.equal(audit.new_value.saleable_return_confirmed, false);
+  assert.equal(audit.new_value.refund_recorded, false);
+  assert.equal(audit.new_value.physical_stock_movement, false);
+  assert.deepEqual(audit.new_value.unit_evidence, reviewed.unitEvidence);
+  assert.deepEqual(fixture.captured.rpcs, ['accounting_refresh_controls']);
+});
 test("Handler blocks conflicting/repeated costs without financial writes", async () => {
   const same = handlerFixture({ existing: { id: "old", status: "posted" } });
   assert.equal((await same.run(payload)).existing, true);

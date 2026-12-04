@@ -76,7 +76,7 @@ export function confirmForeignDocumentaryReview(input: ForeignDocumentaryReviewI
     "facto/foreign-documentary-review", { method: "POST", body: { ...input, reviewKey, confirmed: true, factoAccountedConfirmed: true } });
 }
 
-export function importVerifiedFactoCost(input: { entityId: string; sourceDocumentId: string; amountClp: number; evidence: string }) {
+export function importVerifiedFactoCost(input: { entityId: string; sourceDocumentId: string; amountClp: number; evidence: string; originalCostOnlyConfirmed?: boolean }) {
   return accountingRequest<{ entryId: string; amountClp: number; status: string; existing: boolean }>("facto/cost-entry", { method: "POST", body: input });
 }
 

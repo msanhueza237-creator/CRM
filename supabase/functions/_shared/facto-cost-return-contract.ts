@@ -4,6 +4,10 @@ export type FactoCostReturnInput = {
   amountClp: number;
   evidence: string;
   saleableReturnConfirmed: boolean;
+  kind?: "saleable_return" | "undelivered";
+  notDeliveredConfirmed?: boolean;
+  historicalUnitCostClp?: number;
+  historicalAllocationConfirmed?: boolean;
 };
 
 export type FactoCostReturnPreview = {
@@ -16,5 +20,7 @@ export type FactoCostReturnPreview = {
   otherReversals: number;
   amountClp: number;
   remainingCost: number;
+  kind: "saleable_return" | "undelivered";
+  unitEvidence?: { description: string; quantity: number; unitCostClp: number; managementReviewId: string; revision: number };
   reviewKey: string;
 };

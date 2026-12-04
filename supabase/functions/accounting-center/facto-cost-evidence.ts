@@ -1,4 +1,21 @@
+import { creditNoteCostReview, creditNoteReferences } from "./credit-note-costs.ts";
+import { isPostableFactoDocument, isRejectedFactoDocument } from "./facto-document-policy.ts";
+
 type Row = Record<string, unknown>;
+
+export function originalCostRelatedNotes(source: Row, documents: Row[], acknowledged: unknown): string[] {
+  const notes = documents.filter(d => d.entity_id === source.entity_id && d.source_type === "FACTO" && d.document_type === "sales_credit_note"
+    && creditNoteReferences(d).some(ref => (ref.document_id && String(ref.document_id) === String(source.external_id))
+      || (String(ref.reference_number) === String(source.folio) && String(ref.reference_date) === String(source.issued_on))));
+  if (!notes.length) return [];
+  const reviews = creditNoteCostReview(documents, [], [], "9999-12-31");
+  if (notes.some(n => !isPostableFactoDocument(n) || isRejectedFactoDocument(n)
+    || !reviews.some(r => r.id === n.id && r.invoiceId === source.id && ["partial", "text"].includes(r.kind))))
+    throw new Error("La factura tiene una anulacion o nota ambigua/invalida. Requiere conciliacion conjunta, no un costo nuevo aislado.");
+  if (acknowledged !== true)
+    throw new Error("La factura tiene notas de credito. Confirma que importas solo su costo original; las notas y sus ajustes se mantienen en revision separada.");
+  return notes.map(n => String(n.id)).sort();
+}
 
 // A source-linked posted cost is evidence, regardless of which importer created it.
 // Require its inventory counterpart; a payment, income line or reversed cost is not enough.

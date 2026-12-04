@@ -11,8 +11,9 @@ the new preview route as a legacy write. The old `facto/cost-entry` route reject
 unreviewed credit notes.
 
 The review requires a validated, SII-accepted CLP note, one exact matching
-invoice, balanced original cost, an open period, documented evidence and an
-explicit confirmation that the goods physically returned and are saleable.
+invoice, balanced original cost, an open period and documented evidence.
+The default `saleable_return` mode also requires explicit confirmation that
+the goods physically returned and are saleable.
 Damaged goods under review, estimates, inconsistent references, unbalanced
 costs, drafts and existing note costs are not accepted. Confirmation reloads
 the financial evidence and refuses a stale preview.
@@ -35,9 +36,49 @@ remain a separate authorized accounting workflow.
 
 The CRM does not read the Facto journal through its document API. Evidence of
 the source journal and physical disposition must be independently verified by
-the authorized reviewer. Do not use this screen to invent a reversal absent
-from Facto, or to resolve a global adjustment without its document breakdown.
+the authorized reviewer. The default physical-return mode must not invent a
+reversal absent from Facto or resolve a global adjustment without a breakdown.
+
+## Goods Never Delivered
+
+`kind: "undelivered"` is a separate CRM accounting correction, not an imported
+Facto reversal. It requires `saleableReturnConfirmed: false`,
+`notDeliveredConfirmed: true`, `historicalAllocationConfirmed: true`, and a
+positive whole-peso `historicalUnitCostClp`. Only a partial, single-line note
+is supported. Its exact product description must occur once on the invoice;
+the note quantity cannot exceed the original, and quantity times historical
+unit cost must equal the proposed correction. No proportional sales estimate.
+
+The latest existing management review must confirm non-delivery for the same
+entity and note, with unchanged note and invoice snapshots. Its ID/revision,
+product, quantity and unit cost enter the preview key and audit. Stale facts,
+missing reviews and an old backend fail closed. Human reviewers must reconcile
+the complete invoice cost allocation to its historical ledger; the application
+does not claim to extract that evidence automatically.
+
+The entry identifies itself as a CRM non-delivery correction, carries the
+`verified_historical_undelivered_adjustment` policy, and logs
+`facto.undelivered_cost_adjusted`. It uses the same invoice-wide uniqueness and
+cost bounds as physical returns. It does not change Facto, warehouse quantities,
+sales, VAT, banks or refunds. There is no migration or new service.
+
+For a missing original invoice cost, `facto/cost-entry` requires explicit
+`originalCostOnlyConfirmed: true` when related partial/text notes exist.
+Cancellations, ambiguous/invalid notes, and pre-existing cost/inventory
+movements in the invoice or its notes block this path. Importing the original
+cost never marks its credit notes as resolved. If a later correction fails,
+the genuine original cost remains and the credit-note warning stays visible.
+Posting the original may change its source status from validated to posted.
+If that invalidates an existing management snapshot, explicitly re-review
+the unchanged note facts through the management UI before adjusting the note;
+never bypass or silently rewrite the stale snapshot.
 
 Tests: `node --experimental-strip-types --test scripts/test-facto-cost-return.mjs
 scripts/test-facto-cost-evidence.mjs scripts/test-verified-facto-cost-ui.mjs
 scripts/test-facto-posting-review.mjs scripts/test-dashboard-sales.mjs`.
+
+`node scripts/serve-facto-return-fixture.mjs` serves an isolated UI fixture on
+a random loopback port for browser testing. It uses fictional documents and
+a mocked API, with outbound connections blocked by CSP. It covers explicit
+confirmation, stale previews, old backend rejection and refresh failure.
+Stop the fixture after testing; it is not a production service.

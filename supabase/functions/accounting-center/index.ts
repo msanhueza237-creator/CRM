@@ -24,7 +24,7 @@ import { factoHeader, factoIdentity, factoReferenceLabel, factoPostingDate, isPo
 import { readSourceDocumentSummaries } from "./source-document-read-model.ts";
 import { foreignDocumentaryReviewPreview, foreignDocumentaryReviewKey } from "./foreign-documentary-review.ts";
 import { normalizeFactoDocument } from "./facto-document-normalization.ts";
-import { confirmedCostSourceIds, assertExistingFactoCost } from "./facto-cost-evidence.ts";
+import { confirmedCostSourceIds, assertExistingFactoCost, originalCostRelatedNotes } from "./facto-cost-evidence.ts";
 import { previewFactoCostReturn, costReturnKey } from "./facto-cost-return.ts";
 import type { FactoCostReturnPreview } from "../_shared/facto-cost-return-contract.ts";
 import { factoPostingPreview, assertUnpostedFactoSource, assertFactoPostingSaved } from "./facto-posting-preview.ts";
@@ -3774,15 +3774,16 @@ async function reviewFactoCostReturn(rest: RestClient, profile: Profile, request
   requiredUuid(payload.sourceDocumentId);
   if (payload.preview !== true && (payload.confirmed !== true || typeof payload.reviewKey !== "string"))
     throw new HttpError(400, "Revisa y confirma la reversa antes de registrarla.");
-  const [documents, lines, accounts, periods, entries] = await Promise.all([
+  const [documents, lines, accounts, periods, entries, managementRecords] = await Promise.all([
     readSourceDocumentSummaries(path => selectRows(rest, `${path}&source_type=eq.FACTO`), entityId, "9999-12-31"),
     selectAllRows(rest, `accounting_journal_lines?select=id,account_id,debit_clp,credit_clp,accounting_journal_entries!inner(id,entity_id,source_document_id,status,entry_date,description)&accounting_journal_entries.entity_id=eq.${entityId}&order=id.asc`),
     selectAllRows(rest, `accounting_accounts?select=id,entity_id,classification,account_type,active,allows_posting&entity_id=eq.${entityId}&order=id.asc`),
     selectAllRows(rest, `accounting_periods?select=*&entity_id=eq.${entityId}&order=id.asc`),
     selectAllRows(rest, `accounting_journal_entries?select=id,entity_id,idempotency_key,status&entity_id=eq.${entityId}&idempotency_key=like.facto-*&order=id.asc`),
+    payload.kind === "undelivered" ? selectAllRows(rest, `accounting_management_cost_reviews?select=*&entity_id=eq.${entityId}&source_document_id=eq.${requiredUuid(payload.sourceDocumentId)}&order=revision.desc`) : Promise.resolve([]),
   ]);
   let preview: FactoCostReturnPreview;
-  try { preview = previewFactoCostReturn(payload, documents, lines, accounts, periods, entries, accountingToday()); }
+  try { preview = previewFactoCostReturn(payload, documents, lines, accounts, periods, entries, accountingToday(), managementRecords); }
   catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "No se pudo verificar la devolucion."); }
   if (payload.preview === true) return { preview };
   if (payload.reviewKey !== preview.reviewKey) throw new HttpError(409, "Cambio la evidencia desde la revision. Actualiza y revisa nuevamente; no se registro la reversa.");
@@ -3858,15 +3859,26 @@ async function postFactoCostEntry(
     `accounting_journal_lines?select=id,accounting_journal_entries!inner(entity_id,source_document_id,status)&account_id=eq.${postingAccount(accountByClassification, "cost_of_sales")}&accounting_journal_entries.entity_id=eq.${entityId}&accounting_journal_entries.source_document_id=eq.${sourceDocumentId}&accounting_journal_entries.status=in.(posted,reversed)&limit=1`,
   );
   if (linkedCosts.length) throw new HttpError(409, "Este documento ya tiene un asiento de costo asociado. Revisa el existente para evitar duplicarlo.");
+  let relatedNoteIds: string[] = [];
+  if (!creditNote) {
+    const documents = await readSourceDocumentSummaries(path => selectRows(rest, `${path}&source_type=eq.FACTO`), entityId, "9999-12-31");
+    try { relatedNoteIds = originalCostRelatedNotes(document, documents, payload.originalCostOnlyConfirmed); }
+    catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "Las notas relacionadas requieren revision."); }
+    const priorMovements = await selectRows(rest,
+      `accounting_journal_lines?select=id,accounting_journal_entries!inner(entity_id,source_document_id,status)&account_id=in.(${postingAccount(accountByClassification, "cost_of_sales")},${postingAccount(accountByClassification, "inventory")})&accounting_journal_entries.entity_id=eq.${entityId}&accounting_journal_entries.source_document_id=in.(${[sourceDocumentId, ...relatedNoteIds].join(",")})&limit=1`);
+    if (priorMovements.length) throw new HttpError(409, "Hay costo, borrador o reversa en la factura o sus notas. Requiere conciliacion conjunta, sin duplicar registros.");
+  }
+  const undelivered = reviewedReturn?.kind === "undelivered";
+  const adjustmentMetadata = undelivered ? { policy: "verified_historical_undelivered_adjustment", physical_stock_movement: false, ...reviewedReturn.unitEvidence } : {};
   const lines = creditNote
     ? [
       {
-        ...postingLine(accountByClassification, "inventory", amountClp, 0, "Reverso de inventario por nota de crédito Facto"),
-        metadata: { facto_account_code: "1201", evidence },
+        ...postingLine(accountByClassification, "inventory", amountClp, 0, undelivered ? "Correccion contable de inventario por mercaderia no entregada" : "Reverso de inventario por nota de crédito Facto"),
+        metadata: { facto_account_code: "1201", evidence, ...adjustmentMetadata },
       },
       {
-        ...postingLine(accountByClassification, "cost_of_sales", 0, amountClp, "Reverso de costo de venta Facto"),
-        metadata: { facto_account_code: "5101", evidence },
+        ...postingLine(accountByClassification, "cost_of_sales", 0, amountClp, undelivered ? "Correccion de costo historico por no entrega, revisada en CRM" : "Reverso de costo de venta Facto"),
+        metadata: { facto_account_code: "5101", evidence, ...adjustmentMetadata },
       },
     ]
     : [
@@ -3883,7 +3895,7 @@ async function postFactoCostEntry(
     entityId,
     periodId: periodForDate(reviewedReturn ? periods.filter(p => p.status === "open") : periods, issuedOn),
     date: issuedOn,
-    description: `${creditNote ? "Reverso de costo" : "Costo de venta"} Facto ${String(document.folio || document.external_id || "")}`.trim(),
+    description: `${undelivered ? "Ajuste CRM por no entrega, NC" : creditNote ? "Reverso de costo Facto" : "Costo de venta Facto"} ${String(document.folio || document.external_id || "")}`.trim(),
     reference: String(document.folio || document.external_id || sourceDocumentId),
     sourceType: "FACTO",
     sourceDocumentId,
@@ -3907,7 +3919,7 @@ async function postFactoCostEntry(
   await insertRows(rest, "accounting_audit_events", [{
     entity_id: entityId,
     actor_id: profile.id,
-    action: "facto.cost_entry_imported",
+    action: undelivered ? "facto.undelivered_cost_adjusted" : "facto.cost_entry_imported",
     entity_type: "journal_entry",
     entity_id_text: String(entry.id),
     correlation_id: requestIdToUuid(requestId),
@@ -3917,8 +3929,11 @@ async function postFactoCostEntry(
       amount_clp: amountClp,
       source_module: "facto_accounting_entry",
       evidence,
+      ...(!creditNote ? { original_cost_only: true, related_credit_note_ids: relatedNoteIds } : {}),
       ...(reviewedReturn ? { invoice_id: reviewedReturn.invoiceId, original_cost: reviewedReturn.originalCost,
-        other_reversals: reviewedReturn.otherReversals, saleable_return_confirmed: true, review_key: reviewedReturn.reviewKey } : {}),
+        other_reversals: reviewedReturn.otherReversals, saleable_return_confirmed: !undelivered, adjustment_kind: reviewedReturn.kind,
+        ...(undelivered ? { not_delivered_confirmed: true, historical_allocation_confirmed: true, unit_evidence: reviewedReturn.unitEvidence, physical_stock_movement: false, refund_recorded: false } : {}),
+        review_key: reviewedReturn.reviewKey } : {}),
     },
   }]);
   await rpc(rest, "accounting_refresh_controls", { p_entity_id: entityId });
