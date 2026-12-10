@@ -22,6 +22,8 @@ import {
   type JsonRecord,
 } from "./extraction-logic.ts";
 import { PDFDocument } from "npm:pdf-lib@1.17.1";
+import { isProductSpreadsheet, readProductSpreadsheet } from "./spreadsheet-reader.ts";
+import { SPREADSHEET_EXTRACTION_VERSION } from "./spreadsheet-extraction.ts";
 import {
   FOREIGN_TRADE_PDF_SKILL_VERSION,
   assessPdfExtractionQuality,
@@ -51,7 +53,7 @@ Deno.serve(async (req) => {
   try {
     const rest = getRestClient();
     const route = getRoute(req.url);
-    if (route === "health") return json({ ok: true, service: "foreign-trade-documents", extractionVersion: FOREIGN_TRADE_EXTRACTION_VERSION, embeddedInvoiceParserVersion: EMBEDDED_TEXT_INVOICE_PARSER_VERSION, embeddedPackingListParserVersion: EMBEDDED_TEXT_PACKING_LIST_PARSER_VERSION, fundRequestExtractionVersion: FOREIGN_TRADE_FUND_REQUEST_EXTRACTION_VERSION, agencySettlementExtractionVersion: FOREIGN_TRADE_AGENCY_SETTLEMENT_EXTRACTION_VERSION, freightDocumentExtractionVersion: FOREIGN_TRADE_FREIGHT_DOCUMENT_EXTRACTION_VERSION, pdfSkillVersion: FOREIGN_TRADE_PDF_SKILL_VERSION, requestId }, 200, req);
+    if (route === "health") return json({ ok: true, service: "foreign-trade-documents", extractionVersion: FOREIGN_TRADE_EXTRACTION_VERSION, spreadsheetExtractionVersion: SPREADSHEET_EXTRACTION_VERSION, embeddedInvoiceParserVersion: EMBEDDED_TEXT_INVOICE_PARSER_VERSION, embeddedPackingListParserVersion: EMBEDDED_TEXT_PACKING_LIST_PARSER_VERSION, fundRequestExtractionVersion: FOREIGN_TRADE_FUND_REQUEST_EXTRACTION_VERSION, agencySettlementExtractionVersion: FOREIGN_TRADE_AGENCY_SETTLEMENT_EXTRACTION_VERSION, freightDocumentExtractionVersion: FOREIGN_TRADE_FREIGHT_DOCUMENT_EXTRACTION_VERSION, pdfSkillVersion: FOREIGN_TRADE_PDF_SKILL_VERSION, requestId }, 200, req);
 
     const user = await authenticateRequest(req, rest);
     const profile = await getProfile(rest, user.id);
@@ -242,13 +244,16 @@ async function extractDocument(rest: RestClient, document: JsonRecord, requestId
     if (bytes.byteLength !== fileSize) console.warn("[foreign-trade-documents] file size differs", { requestId, documentId });
     const documentType = String(document.document_type || "other");
     const storedScope = preferredStoredDocumentScope(document, documentType);
+    const spreadsheetResult = isProductSpreadsheet(mimeType, documentType)
+      ? { data: readProductSpreadsheet(bytes, documentType), model: SPREADSHEET_EXTRACTION_VERSION, requestId }
+      : null;
     const embeddedInvoiceResult = mimeType === "application/pdf" && deterministicInvoiceDocumentTypes.has(documentType)
       ? await callEmbeddedTextInvoiceExtraction(bytes, documentType, requestId, storedScope)
       : null;
     const embeddedPackingResult = mimeType === "application/pdf" && deterministicPackingDocumentTypes.has(documentType)
       ? await callEmbeddedTextPackingListExtraction(bytes, documentType, requestId, storedScope)
       : null;
-    const openAiResult = embeddedInvoiceResult || embeddedPackingResult || (
+    const openAiResult = spreadsheetResult || embeddedInvoiceResult || embeddedPackingResult || (
       documentType === "fund_request"
         ? await callOpenAiFundRequestExtraction(bytes, String(document.original_file_name), mimeType, requestId, requestSignal)
         : documentType === "agency_settlement"

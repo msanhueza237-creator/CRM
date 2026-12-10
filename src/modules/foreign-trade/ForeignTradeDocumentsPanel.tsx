@@ -625,7 +625,8 @@ export function ForeignTradeDocumentsPanel({
                 <span>{documentTypeLabel(document.document_type)} · {formatFileSize(document.file_size)} · {formatDateTime(document.created_at)}</span>
                 {sectionScope?.detected ? <small className="foreign-trade-document-scope">Sección: {formatPageNumbers(sectionScope.page_numbers)} de {sectionScope.total_pdf_pages || "?"} página(s)</small> : null}
                 {document.parse_status !== "confirmed" ? <label className="foreign-trade-document-type-editor"><span>Clasificación</span><select value={document.document_type} disabled={busyId === `type:${document.id}` || replacing || deleting || cancelling} onChange={(event) => void reclassify(document, event.target.value as ForeignTradeDocumentType)}>{documentTypes.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label> : null}
-                {document.extraction_error ? <small>{document.extraction_error}</small> : null}
+                {document.document_type === "other" && document.parse_status === "uploaded" ? <small>Solo respaldo: clasificacion Otro, sin analisis de productos.</small> : null}
+                {document.extraction_error ? <small>{humanizeDocumentError(new Error(document.extraction_error))}</small> : null}
               </div>
               <DocumentStatus document={isExtracting ? { ...document, parse_status: "extracting" } : document} />
               <div className="foreign-trade-row-actions">
@@ -1630,7 +1631,7 @@ function inferDocumentType(fileName: string, fallback: ForeignTradeDocumentType)
   if (/purchase.*order|orden.*compra/.test(normalized)) return "purchase_order";
   if (/commercial.*invoice|factura.*comercial/.test(normalized)) return "commercial_invoice";
   if (/flete|freight|maritim|naviera|transport|forwarder/.test(normalized)) return "freight_quote";
-  if (/proforma|pro-forma/.test(normalized)) return "proforma";
+  if (/proforma|pro-forma|cotizacion|quotation/.test(normalized)) return "proforma";
   return fallback;
 }
 function formatFileSize(bytes: number) { return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`; }
@@ -1649,6 +1650,7 @@ function humanizeDocumentError(error: unknown) {
     ? error.message
     : String(details.message || details.details || details.hint || "No se pudo procesar el documento.");
   if (message.includes("OPENAI_API_KEY")) return "La extracción inteligente no está configurada en Supabase.";
+  if (/no credits remaining|insufficient_quota|exceeded.*quota/i.test(message)) return "El proveedor de analisis con IA no tiene saldo disponible. El original sigue guardado; las tablas Excel de productos usan lectura directa sin IA.";
   if (/foreign_trade_upload_auth_failed/i.test(message)) return "Tu sesión del CRM venció o Storage rechazó la autorización. Cierra sesión, vuelve a entrar y repite la carga.";
   if (/foreign_trade_resumable_upload_stalled|foreign_trade_resumable_upload_timeout|foreign_trade_compatible_upload_timeout/i.test(message)) return "La transferencia no avanzó dentro del tiempo permitido y fue cancelada; el documento no quedó registrado. Comprueba tu conexión y vuelve a intentarlo.";
   if (/foreign_trade_compatible_upload_network_error/i.test(message)) return "Las dos rutas de carga fueron probadas, pero la conexión se interrumpió antes de guardar el documento. Comprueba la red y vuelve a intentarlo.";
