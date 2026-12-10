@@ -1,6 +1,6 @@
 import type { JsonRecord } from "./extraction-logic.ts";
 
-export const SPREADSHEET_EXTRACTION_VERSION = "spreadsheet_cells_v1";
+export const SPREADSHEET_EXTRACTION_VERSION = "spreadsheet_cells_v2_quotes";
 export const MAX_SPREADSHEET_ROWS = 550;
 export const MAX_SPREADSHEET_COLUMNS = 60;
 export type SpreadsheetSheet = { name: string; rows: unknown[][] };
@@ -13,9 +13,9 @@ const aliases: Record<Field, RegExp> = {
   name: /^(product|product name|description|item description|descripcion|producto|nombre|nombre producto|articulo)$/,
   sku: /^(sku|item code|product code|codigo|codigo producto|referencia|model|modelo)$/,
   currency: /^(currency|moneda)$/,
-  quantity: /^(quantity|qty|cantidad|cant|total pcs|pcs)$/,
-  unit_price: /^(unit price(?: usd| clp| eur)?|price(?: usd| clp| eur)?|precio unitario(?: usd| clp| eur)?|precio|fob(?! total)(?: .+)?)$/,
-  total_price: /^(fob total|total fob|total price|amount|importe|total importe|total usd|total clp|total eur|total precio|precio total)$/,
+  quantity: /^(quantity|qty|q ty|cantidad|cant|total pcs|pcs)$/,
+  unit_price: /^(unit price(?: usd| clp| eur)?(?: (?:pcs|pc|unit))?|price(?: usd| clp| eur)?|precio unitario(?: usd| clp| eur)?|precio neto unitario|precio unit|precio|fob(?! total)(?: .+)?)$/,
+  total_price: /^(fob total|total fob|total price|amount(?: usd| clp| eur)?|importe|total importe|total usd|total clp|total eur|total precio|precio total)$/,
   box_count: /^(total ctns?|ctns?|cartons?|boxes|total boxes|cajas|total cajas|bultos)$/,
   quantity_per_box: /^(pcs ctn|pcs carton|quantity per box|qty ctn|unidades por caja|cantidad por caja|pcs box)$/,
   box_weight: /^(w ctn|weight ctn|weight per carton|peso caja|peso por caja)$/,
@@ -53,10 +53,41 @@ function columnsFor(row: unknown[]): Columns | null {
       columns[field] = index;
     }
   }
-  if (columns.quantity === undefined || (columns.unit_price === undefined && columns.cbm_total === undefined)) return null;
+  if (columns.quantity === undefined || (columns.unit_price === undefined && columns.cbm_total === undefined && columns.total_price === undefined)) return null;
   // Supplier quotes sometimes leave the description header empty in column A.
   if (columns.name === undefined && columns.quantity > 0 && !normalized(row[0]) && columns.sku !== 0) columns.name = 0;
   return columns.name === undefined ? null : columns;
+}
+
+function recoverUnitPriceColumn(sheet: SpreadsheetSheet, headerIndex: number, columns: Columns): string | null {
+  if (columns.unit_price !== undefined || columns.total_price === undefined) return null;
+  const header = sheet.rows[headerIndex];
+  const products = sheet.rows.slice(headerIndex + 1).filter((row) => {
+    const name = String(row[columns.name!] ?? "").trim();
+    return name && !/^(grand total|total(?: general)?|totales)$/i.test(name) && !columnsFor(row);
+  });
+  if (products.length < 2) return null;
+  const used = new Set(Object.values(columns));
+  const candidates: number[] = [];
+  // A damaged/blank header can be recovered only from one existing numeric column,
+  // reconciled against every product's explicit quantity and amount. Never create prices.
+  for (let index = 0; index < header.length; index += 1) {
+    if (used.has(index) || (header[index] !== null && header[index] !== undefined && header[index] !== "" && typeof header[index] !== "number")) continue;
+    const prices = new Set<number>();
+    const matches = products.every((row) => {
+      const quantity = row[columns.quantity!], total = row[columns.total_price!], price = row[index];
+      if (typeof quantity !== "number" || !Number.isFinite(quantity) || quantity <= 0
+        || typeof total !== "number" || !Number.isFinite(total) || total < 0
+        || typeof price !== "number" || !Number.isFinite(price) || price < 0) return false;
+      prices.add(price);
+      return Math.abs(quantity * price - total) <= 0.011;
+    });
+    if (matches && prices.size > 1) candidates.push(index);
+  }
+  if (candidates.length !== 1) return null;
+  columns.unit_price = candidates[0];
+  const column = (candidates[0] >= 26 ? String.fromCharCode(64 + Math.floor(candidates[0] / 26)) : "") + String.fromCharCode(65 + candidates[0] % 26);
+  return `${sheet.name}: precio unitario reconocido en columna ${column} por coincidencia de cantidad x precio = importe en las ${products.length} filas. Encabezado ausente o no textual; revisar antes de importar.`;
 }
 
 function dimensions(row: unknown[], header: unknown[], columns: Columns, boxes: number | null, cbm: number | null, label: string) {
@@ -110,7 +141,9 @@ export function parseSpreadsheetTables(sheets: SpreadsheetSheet[], documentType:
       }
       continue;
     }
-    if (documentType !== "packing_list" && columns.unit_price === undefined) throw new Error(`La hoja ${sheet.name} no identifica el precio unitario.`);
+    const priceRecovery = documentType === "packing_list" ? null : recoverUnitPriceColumn(sheet, headerIndex, columns);
+    if (priceRecovery) warnings.push(priceRecovery);
+    if (documentType !== "packing_list" && columns.unit_price === undefined) throw new Error(`La hoja ${sheet.name} no identifica una columna unica de precio unitario. Usa un encabezado Precio unitario y valores numericos; no se importo parcialmente.`);
     recognizedSheets.push(sheet.name);
     const header = sheet.rows[headerIndex];
     const context = sheet.rows.slice(0, headerIndex + 1).flat().map(String).join(" ");
@@ -137,7 +170,7 @@ export function parseSpreadsheetTables(sheets: SpreadsheetSheet[], documentType:
       if (quantity === null || quantity <= 0) throw new Error(`${label}: falta una cantidad positiva.`);
       const unitPrice = get("unit_price");
       if (documentType !== "packing_list" && (unitPrice === null || unitPrice < 0)) throw new Error(`${label}: precio unitario ausente o invalido.`);
-      const rowWarnings: string[] = [];
+      const rowWarnings: string[] = priceRecovery ? [priceRecovery] : [];
       const total = get("total_price") ?? (unitPrice === null ? null : Number((quantity * unitPrice).toFixed(6)));
       if (total !== null && unitPrice !== null && Math.abs(quantity * unitPrice - total) > 0.011) throw new Error(`${label}: el importe no coincide con cantidad por precio.`);
       const boxes = get("box_count");
@@ -181,7 +214,7 @@ export function parseSpreadsheetTables(sheets: SpreadsheetSheet[], documentType:
     }
     if (!sheetLines.length) throw new Error(`La hoja ${sheet.name} tiene encabezados pero no productos.`);
     for (const totalRow of totals) {
-      for (const field of ["total_price", "box_count", "cbm_total", "gross_weight_kg", "net_weight_kg"] as const) {
+      for (const field of ["quantity", "total_price", "box_count", "cbm_total", "gross_weight_kg", "net_weight_kg"] as const) {
         if (columns[field] === undefined) continue;
         const stated = numeric(totalRow.values[columns[field]!], totalRow.label);
         const calculated = sumComplete(sheetLines, field);

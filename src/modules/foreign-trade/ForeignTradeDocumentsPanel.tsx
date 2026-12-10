@@ -75,20 +75,7 @@ import {
   resolveForeignTradeAgencyPaymentScope,
 } from "./foreignTradeAgencyPaymentScope";
 
-const documentTypes: Array<{ value: ForeignTradeDocumentType; label: string }> = [
-  { value: "proforma", label: "Proforma" },
-  { value: "purchase_order", label: "Orden de compra" },
-  { value: "commercial_invoice", label: "Commercial invoice" },
-  { value: "packing_list", label: "Packing list" },
-  { value: "freight_quote", label: "Factura / cotización de transporte" },
-  { value: "bill_of_lading", label: "Bill of lading" },
-  { value: "certificate_of_origin", label: "Certificado de origen" },
-  { value: "customs_document", label: "Documento aduanero" },
-  { value: "payment_receipt", label: "Comprobante de pago" },
-  { value: "fund_request", label: "Solicitud / provisión de fondos" },
-  { value: "agency_settlement", label: "Rendición final de agencia" },
-  { value: "other", label: "Otro" },
-];
+import { canAnalyzeSpreadsheetQuotation, documentTypes, inferDocumentType, isSpreadsheetFile } from "./foreignTradeDocumentClassification";
 
 const productExtractableDocumentTypes = new Set<ForeignTradeDocumentType>([
   "proforma",
@@ -424,8 +411,9 @@ export function ForeignTradeDocumentsPanel({
     } finally { setBusyId(""); }
   }
 
-  async function reclassify(document: ForeignTradeDocument, nextType: ForeignTradeDocumentType) {
+  async function reclassify(document: ForeignTradeDocument, nextType: ForeignTradeDocumentType, analyzeQuotation = false) {
     if (nextType === document.document_type) return;
+    if (analyzeQuotation && (!canAnalyzeSpreadsheetQuotation(document) || nextType !== "proforma" || busyId)) return;
     setBusyId(`type:${document.id}`); setError(""); setMessage("");
     try {
       if (["queued", "extracting"].includes(document.parse_status) || extractingIds.has(document.id)) {
@@ -434,6 +422,10 @@ export function ForeignTradeDocumentsPanel({
       }
       await updateForeignTradeDocumentType(document.id, nextType);
       await load();
+      if (analyzeQuotation) {
+        await retry({ ...document, document_type: nextType }, true);
+        return;
+      }
       setMessage(extractableDocumentTypes.has(nextType)
         ? "Tipo actualizado. Usa Analizar para iniciar la lectura con la clasificación correcta."
         : "Tipo actualizado. El original quedó disponible como respaldo y no requiere extracción de productos.");
@@ -590,7 +582,7 @@ export function ForeignTradeDocumentsPanel({
           <input multiple disabled={Boolean(busyId)} type="file" accept=".pdf,.xls,.xlsx,.csv,application/pdf,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" onChange={(event) => { selectFiles(event.target.files); event.currentTarget.value = ""; }} />
         </label>
         {pendingFiles.length ? <div className="foreign-trade-pending-documents">{pendingFiles.map((pending) => <article key={pending.key}>
-          <div><FileText size={17} /><span><strong>{pending.file.name}</strong><small>{formatFileSize(pending.file.size)}</small></span></div>
+          <div><FileText size={17} /><span><strong>{pending.file.name}</strong><small>{formatFileSize(pending.file.size)}</small>{pending.documentType === "other" && isSpreadsheetFile(pending.file.name) ? <button className="ghost-button" type="button" disabled={Boolean(busyId)} onClick={() => updatePendingType(pending.key, "proforma")}><FileSpreadsheet size={16} /> Usar como cotización</button> : null}</span></div>
           <label><span>Tipo</span><select value={pending.documentType} disabled={Boolean(busyId)} onChange={(event) => updatePendingType(pending.key, event.target.value as ForeignTradeDocumentType)}>{documentTypes.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label>
           <button className="icon-button danger" type="button" title="Quitar de la carga" disabled={Boolean(busyId)} onClick={() => removePendingFile(pending.key)}><X size={15} /></button>
         </article>)}</div> : null}
@@ -624,12 +616,13 @@ export function ForeignTradeDocumentsPanel({
                 <strong>{document.original_file_name}</strong>
                 <span>{documentTypeLabel(document.document_type)} · {formatFileSize(document.file_size)} · {formatDateTime(document.created_at)}</span>
                 {sectionScope?.detected ? <small className="foreign-trade-document-scope">Sección: {formatPageNumbers(sectionScope.page_numbers)} de {sectionScope.total_pdf_pages || "?"} página(s)</small> : null}
-                {document.parse_status !== "confirmed" ? <label className="foreign-trade-document-type-editor"><span>Clasificación</span><select value={document.document_type} disabled={busyId === `type:${document.id}` || replacing || deleting || cancelling} onChange={(event) => void reclassify(document, event.target.value as ForeignTradeDocumentType)}>{documentTypes.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label> : null}
+                {document.parse_status !== "confirmed" ? <label className="foreign-trade-document-type-editor"><span>Clasificación</span><select value={document.document_type} disabled={Boolean(busyId)} onChange={(event) => void reclassify(document, event.target.value as ForeignTradeDocumentType)}>{documentTypes.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select></label> : null}
                 {document.document_type === "other" && document.parse_status === "uploaded" ? <small>Solo respaldo: clasificacion Otro, sin analisis de productos.</small> : null}
                 {document.extraction_error ? <small>{humanizeDocumentError(new Error(document.extraction_error))}</small> : null}
               </div>
               <DocumentStatus document={isExtracting ? { ...document, parse_status: "extracting" } : document} />
               <div className="foreign-trade-row-actions">
+                {canAnalyzeSpreadsheetQuotation(document) ? <button className="ghost-button" type="button" disabled={Boolean(busyId) || isExtracting} onClick={() => void reclassify(document, "proforma", true)}>{busyId === `type:${document.id}` || busyId === document.id ? <LoaderCircle className="spin" size={16} /> : <ScanText size={16} />} Analizar cotización</button> : null}
                 <button className="icon-button" type="button" title="Abrir original privado" disabled={busyId === `download:${document.id}`} onClick={() => void downloadDocument(document)}>{busyId === `download:${document.id}` ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}</button>
                 {isPdf && sectionAwareDocumentTypes.has(document.document_type) ? <button className="ghost-button" type="button" title={sectionScope?.detected ? `Descargar solo ${documentTypeLabel(document.document_type)}` : `Detectar y descargar solo ${documentTypeLabel(document.document_type)}`} disabled={busyId === `section:${document.id}`} onClick={() => void downloadDocumentSection(document)}>{busyId === `section:${document.id}` ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />} {sectionScope?.detected ? "Sección" : "Detectar sección"}</button> : null}
                 {isPdf && sectionAwareDocumentTypes.has(document.document_type) && document.parse_status !== "confirmed" ? <button className="ghost-button" type="button" title="Corregir manualmente las páginas de esta sección" disabled={isExtracting || busyId === `pages:${document.id}`} onClick={() => void defineDocumentSection(document)}>{busyId === `pages:${document.id}` ? <LoaderCircle className="spin" size={16} /> : <ScanText size={16} />} Páginas</button> : null}
@@ -1563,7 +1556,7 @@ function productDocumentReviewCopy(type: ForeignTradeDocumentType) {
   if (type === "commercial_invoice") return { label: "Commercial Invoice", numberLabel: "Número de invoice", article: "la Commercial Invoice" };
   if (type === "packing_list") return { label: "Packing List", numberLabel: "Referencia del packing list", article: "el Packing List" };
   if (type === "purchase_order") return { label: "orden de compra", numberLabel: "Referencia de orden", article: "la orden de compra" };
-  return { label: "proforma", numberLabel: "Número de proforma", article: "la proforma" };
+  return { label: "cotización / proforma", numberLabel: "Número de cotización / proforma", article: "la cotización / proforma" };
 }
 function getDocumentScope(document: ForeignTradeDocument): ForeignTradeDocumentScope | null {
   const sources = [document.review_result, document.extraction_result];
@@ -1621,18 +1614,6 @@ function parsePageSelection(value: string) {
     if (Number.isInteger(page) && page > 0) pages.add(page);
   }
   return [...pages].sort((left, right) => left - right);
-}
-function inferDocumentType(fileName: string, fallback: ForeignTradeDocumentType): ForeignTradeDocumentType {
-  const normalized = fileName.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-  if (/rendicion|liquidacion.*agencia|cuenta.*gasto/.test(normalized)) return "agency_settlement";
-  if (/solc|solicitud.*fond|provision.*fond/.test(normalized)) return "fund_request";
-  if (/packing|lista.*empaque/.test(normalized)) return "packing_list";
-  if (/(^|\W)(bill of lading|b\/l|bl)(\W|$)|conocimiento.*embarque/.test(normalized)) return "bill_of_lading";
-  if (/purchase.*order|orden.*compra/.test(normalized)) return "purchase_order";
-  if (/commercial.*invoice|factura.*comercial/.test(normalized)) return "commercial_invoice";
-  if (/flete|freight|maritim|naviera|transport|forwarder/.test(normalized)) return "freight_quote";
-  if (/proforma|pro-forma|cotizacion|quotation/.test(normalized)) return "proforma";
-  return fallback;
 }
 function formatFileSize(bytes: number) { return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`; }
 function formatDateTime(value: string) { return new Intl.DateTimeFormat("es-CL", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)); }

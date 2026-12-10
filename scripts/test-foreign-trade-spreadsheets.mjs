@@ -5,6 +5,7 @@ import ts from "typescript";
 import * as XLSX from "xlsx";
 import { parseSpreadsheetTables } from "../supabase/functions/foreign-trade-documents/spreadsheet-extraction.ts";
 import { prepareExtraction } from "../supabase/functions/foreign-trade-documents/extraction-logic.ts";
+import { canAnalyzeSpreadsheetQuotation, documentTypes, inferDocumentType } from "../src/modules/foreign-trade/foreignTradeDocumentClassification.ts";
 
 const readerUrl = new URL("../supabase/functions/foreign-trade-documents/spreadsheet-reader.ts", import.meta.url);
 const readerSource = (await readFile(readerUrl, "utf8"))
@@ -76,6 +77,38 @@ assert.throws(() => parse([[...spanish[0], "Currency"], [...spanish[1], "EUR"]])
 const packing = [["Description", "Quantity", "TOTAL CTNS", "TOTAL CBM"], ["Part", 2, 1, 0.1]];
 assert.equal(parse(packing, "Packing", "packing_list").lines[0].unit_price, null);
 
+const damagedHeader = ["Description", "QTY", 46366, "FOB TOTAL", "CBM"];
+const quotedRows = [["Diffuser A", 100, 4.13, 413, 0.6912], ["Grille B", 150, 5.25, 787.5, 1.3122]];
+for (const missingHeader of [null, "", 46366]) {
+  const recovered = parse([[...damagedHeader.slice(0, 2), missingHeader, ...damagedHeader.slice(3)], ...quotedRows]);
+  assert.equal(recovered.lines[0].unit_price, 4.13);
+  assert.equal(recovered.lines[1].unit_price, 5.25);
+  assert.match(recovered.warnings.join(" "), /columna C.*2 filas/);
+  assert.match(recovered.lines[0].warnings.join(" "), /Encabezado ausente/);
+  assert.equal(recovered.document_totals.total, 1200.5);
+}
+assert.throws(() => parse([damagedHeader, quotedRows[0]]), /columna unica/, "one row is not sufficient evidence");
+assert.throws(() => parse([damagedHeader, quotedRows[0], ["Mismatch",150,5.25,800,1]]), /columna unica/);
+assert.throws(() => parse([[...damagedHeader,null], ...quotedRows.map(row=>[...row,row[2]])]), /columna unica/, "two matching columns are ambiguous");
+assert.throws(() => parse([damagedHeader, quotedRows[0], ["Same price",200,4.13,826,1]]), /columna unica/, "constant values are insufficient");
+assert.throws(() => parse([["Description","QTY","Unknown cost","FOB TOTAL","CBM"],...quotedRows]), /columna unica/, "a labeled but unknown cost must not be silently reinterpreted");
+assert.throws(() => parse([damagedHeader,...quotedRows,["TOTAL",999,null,1200.5,2.0034]]), /total quantity/);
+assert.equal(parse([["Description","Q'ty","Unit Price (USD/PCS)","Amount USD"],["Part",2,3.5,7]]).lines[0].unit_price,3.5);
+
+assert.equal(documentTypes.find(type=>type.value==="proforma").label,"Cotización / Proforma");
+for (const extension of ["xlsx","XLS","csv"]) {
+  assert.equal(inferDocumentType(`pedido acondipart.${extension}`,"other"),"proforma");
+  assert.equal(inferDocumentType(`Cotización producto.${extension}`,"other"),"proforma");
+  assert.equal(canAnalyzeSpreadsheetQuotation({original_file_name:`archivo.${extension}`,document_type:"other",parse_status:"uploaded"}),true);
+}
+for (const status of ["queued","extracting","confirmed"]) assert.equal(canAnalyzeSpreadsheetQuotation({original_file_name:"archivo.xlsx",document_type:"other",parse_status:status}),false);
+assert.equal(canAnalyzeSpreadsheetQuotation({original_file_name:"archivo.pdf",document_type:"other",parse_status:"uploaded"}),false);
+assert.equal(inferDocumentType("rendicion pedido.xlsx","other"),"agency_settlement");
+assert.equal(inferDocumentType("cotizacion flete.xlsx","other"),"freight_quote");
+assert.equal(inferDocumentType("pedido packing list.xlsx","other"),"packing_list");
+assert.equal(inferDocumentType("pedido cliente.xlsx","commercial_invoice"),"commercial_invoice");
+assert.equal(inferDocumentType("respaldo.xlsx","other"),"other");
+
 function book(rows, type = "xlsx", mutate) {
   const workbook = XLSX.utils.book_new();
   const sheet = XLSX.utils.aoa_to_sheet(rows);
@@ -96,9 +129,12 @@ assert.match(functionSource, /"review_required",\s*prepared.extraction/);
 const ui = await readFile(new URL("../src/modules/foreign-trade/ForeignTradeDocumentsPanel.tsx", import.meta.url), "utf8");
 assert.match(ui, /Solo respaldo: clasificacion Otro/);
 assert.match(ui, /humanizeDocumentError\(new Error\(document.extraction_error\)\)/);
+assert.match(ui, /Analizar cotización/);
+assert.match(ui, /await updateForeignTradeDocumentType\(document.id, nextType\);[\s\S]*?if \(analyzeQuotation\) \{\s*await retry/);
 
-if (process.env.FOREIGN_TRADE_TEST_FILE) {
-  const bytes = await readFile(process.env.FOREIGN_TRADE_TEST_FILE);
+const originalFiles = process.env.FOREIGN_TRADE_TEST_FILES ? JSON.parse(process.env.FOREIGN_TRADE_TEST_FILES) : process.env.FOREIGN_TRADE_TEST_FILE ? [process.env.FOREIGN_TRADE_TEST_FILE] : [];
+for (const originalFile of originalFiles) {
+  const bytes = await readFile(originalFile);
   const result = readProductSpreadsheet(bytes, "proforma");
   const prepared = prepareExtraction(result);
   const sourceBook = XLSX.read(bytes, { type: "buffer" });
@@ -112,7 +148,8 @@ if (process.env.FOREIGN_TRADE_TEST_FILE) {
   const sum = (column) => Number(products.reduce((total, row) => total + row[column], 0).toFixed(9));
   assert.equal(result.document_totals.total, sum(4));
   assert.equal(result.document_totals.cbm_total, sum(7));
-  assert.equal(result.document_totals.gross_weight_kg, null);
+  const completeWeight = products.every(row=>typeof row[6]==="number" && row[6]>0);
+  assert.equal(result.document_totals.gross_weight_kg, completeWeight ? sum(6) : null);
   assert.equal(prepared.extraction.lines.length, products.length);
   assert.equal(prepared.warnings.some((warning) => /mismatch|incomplete_line/.test(warning.code)), false);
   console.log(JSON.stringify({ originalVerified: true, products: products.length, quantity: sum(1), fob: sum(4), cbm: sum(7), missingWeight: result.lines.filter((line) => line.gross_weight_kg === null).length }));
