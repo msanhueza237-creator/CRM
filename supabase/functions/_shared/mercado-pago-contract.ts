@@ -24,4 +24,18 @@ export type MercadoPagoReleaseReview = {
   errors: string[]; warnings: string[]; balanced: boolean;
   comparison: { new: number; duplicate: number; review: number; existing: number };
   previewOnly: true;
+  importPlan?: MercadoPagoImportPlan;
+};
+
+export type MercadoPagoImportDecision = "new" | "registered" | "reserve" | "historical" | "review" | "period" | "unsupported";
+export type MercadoPagoImportPlan = {
+  key: string; bankAccountId: string; legacyThrough: string | null;
+  items: Array<{ eventKey: string; fingerprint: string; rowNumber: number; decision: MercadoPagoImportDecision }>;
+  counts: Record<MercadoPagoImportDecision, number>;
+  credits: number; debits: number; errors: string[];
+};
+export type MercadoPagoImportResult = {
+  batchId: string; imported: number; alreadyRegistered: number; excluded: number;
+  credits: number; debits: number; journalEntriesCreated: 0; reconciled: 0;
+  balancesChanged: false; status: "movements_registered";
 };

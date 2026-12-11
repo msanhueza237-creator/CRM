@@ -960,7 +960,7 @@ function BankImportView({ data, busy, runAction }: ActionViewProps) {
   }
   const bankBatches = data.batches.filter((batch) => ["SCOTIABANK", "BANCO_ESTADO", "MERCADO_PAGO"].includes(batch.source_type));
   return <div className="accounting-view-stack">
-    {data.profile.permissions.includes("config") ? <MercadoPagoConnectionPanel entityId={data.entity.id} /> : null}
+    {data.profile.permissions.includes("config") ? <MercadoPagoConnectionPanel entityId={data.entity.id} onImported={() => { void runAction("mp-import-refresh", async () => undefined, "Movimientos Mercado Pago registrados sin conciliacion automatica."); }} /> : null}
     <section className="panel accounting-bank-reality">
       <div className="accounting-panel-heading"><div><p>Control de tesorería</p><h2>Saldos verificados y Libro Mayor</h2><span>El saldo disponible se muestra como realidad bancaria. La diferencia contable permanece visible hasta importar y clasificar todos los movimientos.</span></div><strong>{clp(bankReality.availableClp)}</strong></div>
       <div className="accounting-bank-reality-grid">{bankReality.accounts.map((account) => <article key={account.key}>

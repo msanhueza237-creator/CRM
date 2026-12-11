@@ -22,7 +22,7 @@ import type { AccountingLoan, LoanDraft, LoanPosting, LoanPreview } from "../typ
 import type { CustomerProfitabilityReport } from "../../supabase/functions/_shared/customer-profitability-contract";
 import type { FactoPostingPreview } from "../../supabase/functions/_shared/facto-posting-contract";
 import type { FactoCostReturnInput, FactoCostReturnPreview } from "../../supabase/functions/_shared/facto-cost-return-contract";
-import type { MercadoPagoConnection, MercadoPagoReleaseReport, MercadoPagoReleaseReview } from "../../supabase/functions/_shared/mercado-pago-contract";
+import type { MercadoPagoConnection, MercadoPagoReleaseReport, MercadoPagoReleaseReview, MercadoPagoImportResult } from "../../supabase/functions/_shared/mercado-pago-contract";
 
 type RequestOptions = { method?: "GET" | "POST"; body?: unknown; signal?: AbortSignal };
 import type { ManagementCostInput, ManagementCostReview, ManagementCostPreview } from "../../supabase/functions/_shared/management-cost-contract";
@@ -67,6 +67,9 @@ export function getMercadoPagoReports(entityId: string, signal?: AbortSignal) {
 }
 export function reviewMercadoPagoReport(entityId: string, reportId: string, signal?: AbortSignal) {
   return accountingRequest<MercadoPagoReleaseReview>("mercado-pago/reports/review", { method: "POST", body: { entityId, reportId }, signal });
+}
+export function applyMercadoPagoReport(entityId: string, reportId: string, reviewKey: string, signal?: AbortSignal) {
+  return accountingRequest<MercadoPagoImportResult>("mercado-pago/reports/apply", { method: "POST", body: { entityId, reportId, reviewKey, confirmed: true }, signal });
 }
 
 export interface ForeignDocumentaryReviewInput {

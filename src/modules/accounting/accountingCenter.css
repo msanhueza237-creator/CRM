@@ -1912,3 +1912,7 @@
 .accounting-mp-reports .accounting-table-wrapper { overflow-x: auto; max-width: 100%; }
 .accounting-mp-reports table { width: 100%; min-width: 560px; }
 .accounting-mp-reports th, .accounting-mp-reports td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #d5e2e5; }
+.accounting-mp-import { padding-block: 1rem; border-block: 1px solid var(--border-color, #d5e1e5); }
+.accounting-mp-confirm { display: flex; align-items: flex-start; gap: .65rem; margin-block: 1rem; }
+.accounting-mp-confirm input[type="checkbox"] { flex: 0 0 18px; width: 18px; min-height: 18px; height: 18px; margin-top: 3px; }
+.accounting-mp-confirm span { min-width: 0; overflow-wrap: anywhere; }

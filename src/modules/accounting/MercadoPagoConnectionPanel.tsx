@@ -4,7 +4,7 @@ import { verifyMercadoPagoConnection } from "../../lib/accountingApi";
 import type { MercadoPagoConnection } from "../../../supabase/functions/_shared/mercado-pago-contract";
 import { MercadoPagoReportsPanel } from "./MercadoPagoReportsPanel";
 
-export function MercadoPagoConnectionPanel({ entityId }: { entityId: string }) {
+export function MercadoPagoConnectionPanel({ entityId, onImported }: { entityId: string; onImported?: () => void }) {
   const [connection, setConnection] = useState<MercadoPagoConnection | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -43,6 +43,6 @@ export function MercadoPagoConnectionPanel({ entityId }: { entityId: string }) {
     {connection?.status === "not_configured" ? <p className="accounting-table-note" role="status">Credencial y cuenta autorizada: pendientes de configurar en el servidor.</p> : null}
     {connection?.reports ? <p className="accounting-table-note">Reporte anterior de operaciones: retiros {connection.reports.includesWithdrawals === true ? "incluidos" : connection.reports.includesWithdrawals === false ? "no incluidos" : "sin confirmar"}. La revisión de Liberaciones se consulta por separado.</p> : null}
     {connection ? <small>Consulta: {new Date(connection.checkedAt).toLocaleString("es-CL", { timeZone: "America/Santiago" })}</small> : null}
-    <MercadoPagoReportsPanel entityId={entityId} />
+    <MercadoPagoReportsPanel entityId={entityId} onImported={onImported} />
   </section>;
 }

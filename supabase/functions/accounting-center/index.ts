@@ -4,6 +4,8 @@ import { checkMercadoPagoConnection, MercadoPagoConnectionError } from "./mercad
 import { releaseReportSession } from "./mercado-pago-reports.ts";
 import { readReleaseFile } from "./mercado-pago-release-file.ts";
 import { compareReleaseHistory, chileDay } from "./mercado-pago-release.ts";
+import { MP_RELEASE_PROFILE, planReleaseImport, buildReleaseTransactions, verifyReleaseTransactions, type ReleaseImportContext } from "./mercado-pago-import.ts";
+import type { MercadoPagoReleaseReview, MercadoPagoImportResult } from "../_shared/mercado-pago-contract.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
 import { buildCheckPortfolio } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
@@ -57,7 +59,7 @@ Deno.serve(async (request) => {
   try {
     const rest = getRestClient();
     const route = routeFrom(request.url);
-    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_review_v1", requestId }, 200, request);
+    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_import_v1", requestId }, 200, request);
 
     if (route === "internal/agent-report" && request.method === "POST") {
       return json(await accountingAgentReport(request, rest), 200, request);
@@ -93,7 +95,7 @@ Deno.serve(async (request) => {
         "import_shipments?select=id,reference,title,status,updated_at&status=neq.cancelled&order=created_at.desc,id.asc") }, 200, request);
     }
     if ((route === "mercado-pago/reports" && request.method === "GET")
-      || (route === "mercado-pago/reports/review" && request.method === "POST")) {
+      || (["mercado-pago/reports/review", "mercado-pago/reports/apply"].includes(route) && request.method === "POST")) {
       requirePermission(profile, "config");
       const payload: JsonRecord = request.method === "POST" ? await readJson(request) : { entityId: new URL(request.url).searchParams.get("entityId") };
       const entityId = requiredUuid(payload.entityId);
@@ -102,13 +104,17 @@ Deno.serve(async (request) => {
         const session = await releaseReportSession(entityId, {
           accessToken: Deno.env.get("MERCADOPAGO_ACCESS_TOKEN"), userId: Deno.env.get("MERCADOPAGO_USER_ID"), entityId: Deno.env.get("MERCADOPAGO_ENTITY_ID"),
         });
-        const result = request.method === "GET" ? { reports: await session.list(), checkedAt: new Date().toISOString(), includesWithdrawals: true }
+        let result: unknown = request.method === "GET" ? { reports: await session.list(), checkedAt: new Date().toISOString(), includesWithdrawals: true }
           : await reviewMercadoPagoRelease(rest, profile, entityId, await session.download(requiredText(payload.reportId, 30)));
+        if (route === "mercado-pago/reports/apply") {
+          requirePermission(profile, "import");
+          result = await applyMercadoPagoRelease(rest, profile, entityId, result as MercadoPagoReleaseReview, payload);
+        }
         const response = json(result, 200, request); response.headers.set("Cache-Control", "no-store"); return response;
       } catch (error) {
         if (error instanceof HttpError) throw error;
         if (error instanceof MercadoPagoConnectionError) throw new HttpError(error.status, error.message);
-        throw new HttpError(502, "No se pudo completar la revision de Mercado Pago. No se aplicaron movimientos.");
+        throw new HttpError(502, route.endsWith("/apply") ? "No se pudo verificar el resultado de la importacion. Revisa el reporte antes de repetir; no se ejecutaron conciliaciones automaticas." : "No se pudo completar la revision de Mercado Pago. No se aplicaron movimientos.");
       }
     }
     if (route === "facto/foreign-documentary-review" && request.method === "POST") {
@@ -1664,6 +1670,72 @@ async function syncForeignTrade(rest: RestClient, profile: Profile, requestId: s
   };
 }
 
+async function mercadoPagoImportContext(rest: RestClient, entityId: string): Promise<ReleaseImportContext> {
+  const accounts = await selectRows(rest, `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&institution=eq.Mercado%20Pago&currency=eq.CLP&active=eq.true&limit=2`);
+  if (accounts.length !== 1) throw new HttpError(409, "Debe existir una unica cuenta activa Mercado Pago CLP. No se creo ni cambio ninguna cuenta.");
+  const bankAccountId = String(accounts[0].id);
+  const existing = await selectAllRows(rest, `accounting_bank_transactions?select=*&entity_id=eq.${entityId}&bank_account_id=eq.${bankAccountId}&order=id.asc`);
+  const periods = await selectAllRows(rest, `accounting_periods?select=id,starts_on,ends_on,status&entity_id=eq.${entityId}&order=id.asc`);
+  return { entityId, bankAccountId, existing, periods };
+}
+
+async function applyMercadoPagoRelease(rest: RestClient, profile: Profile, entityId: string, review: MercadoPagoReleaseReview, payload: JsonRecord): Promise<MercadoPagoImportResult> {
+  if (payload.confirmed !== true) throw new HttpError(400, "Confirma expresamente el registro de los movimientos revisados.");
+  const context = await mercadoPagoImportContext(rest, entityId);
+  const plan = await planReleaseImport(review, context);
+  if (plan.errors.length || plan.key !== requiredText(payload.reviewKey, 64)) throw new HttpError(409, "La revision cambio o tiene errores. Revisa nuevamente antes de confirmar.");
+  if (!plan.counts.new || plan.counts.new > 1000) throw new HttpError(409, "No hay movimientos nuevos aplicables o el lote excede el limite verificable.");
+  const now = new Date().toISOString();
+  const summary = { source_format: MP_RELEASE_PROFILE, preview_only: true, movements_only: true,
+    bank_account_id: context.bankAccountId, report: review.report, review_key: plan.key,
+    counts: plan.counts, credits: plan.credits, debits: plan.debits, approved_at: now,
+    provider_closing_not_applied: review.closing, legacy_through: plan.legacyThrough };
+  const initial = await upsertRows(rest, "accounting_import_batches", [{ entity_id: entityId, source_type: "MERCADO_PAGO",
+    import_profile: MP_RELEASE_PROFILE, status: "validated", file_name: review.report.fileName, storage_path: review.evidencePath,
+    file_hash: review.hash, row_count: review.rows.length, summary, imported_by: profile.id }], "entity_id,source_type,file_hash", true);
+  const batch = initial[0] || (await selectRows(rest, `accounting_import_batches?select=*&entity_id=eq.${entityId}&source_type=eq.MERCADO_PAGO&file_hash=eq.${review.hash}&limit=1`))[0];
+  if (!batch || batch.import_profile !== MP_RELEASE_PROFILE) throw new HttpError(409, "El original ya pertenece a otro flujo; requiere revision.");
+  const batchId = String(batch.id);
+  if (!initial.length) {
+    const claimed = await patchRows(rest, "accounting_import_batches", `id=eq.${batchId}&status=in.(partial,failed,previewed)`, { status: "validated", summary, updated_at: now });
+    if (claimed.length !== 1) throw new HttpError(409, "Este reporte tiene una aplicacion en curso o incierta. No se reinicio ni duplico.");
+  }
+  try {
+    const fresh = await mercadoPagoImportContext(rest, entityId);
+    if ((await planReleaseImport(review, fresh)).key !== plan.key) throw new HttpError(409, "Cambios concurrentes detectados. Revisa nuevamente el reporte.");
+    await upsertRows(rest, "accounting_import_rows", plan.items.map(item => ({ batch_id: batchId, row_number: item.rowNumber, fingerprint: item.fingerprint,
+      status: item.decision === "new" ? "new" : item.decision === "registered" ? "duplicate" : "skipped",
+      normalized_data: { ...review.rows.find(row => row.eventKey === item.eventKey), source_format: MP_RELEASE_PROFILE, decision: item.decision },
+      validation_errors: item.decision === "new" || item.decision === "registered" ? [] : [item.decision] })), "batch_id,row_number", true);
+    await insertRows(rest, "accounting_audit_events", [{ entity_id: entityId, actor_id: profile.id,
+      action: "mercado_pago.release_import_authorized", entity_type: "import_batch", entity_id_text: batchId,
+      new_value: { ...summary, evidence_sha256: review.hash, fingerprints: plan.items.filter(item => item.decision === "new").map(item => item.fingerprint) } }]);
+    // One atomic INSERT, with the existing unique account/fingerprint constraint. Never update a bank row.
+    const created = await upsertRows(rest, "accounting_bank_transactions", buildReleaseTransactions(review, plan, entityId, batchId, profile.id), "bank_account_id,fingerprint", true);
+    const persisted = await mercadoPagoImportContext(rest, entityId);
+    verifyReleaseTransactions(review, plan, persisted);
+    const registered = plan.items.filter(item => item.decision === "new" || item.decision === "registered");
+    await patchRows(rest, "accounting_import_rows", `batch_id=eq.${batchId}&status=eq.new&row_number=in.(${registered.map(item => item.rowNumber).join(",")})`, { status: "imported" });
+    const imported = created.length;
+    const result: MercadoPagoImportResult = { batchId, imported, alreadyRegistered: registered.length - imported,
+      excluded: review.rows.length - registered.length,
+      credits: Math.round(created.reduce((n,row) => n + Number(row.credit) * 100, 0)) / 100,
+      debits: Math.round(created.reduce((n,row) => n + Number(row.debit) * 100, 0)) / 100,
+      journalEntriesCreated: 0, reconciled: 0, balancesChanged: false, status: "movements_registered" };
+    // A partial selection cannot become evidence of a full statement balance.
+    const batchCount = persisted.existing.filter(row => row.import_batch_id === batchId).length;
+    await patchRows(rest, "accounting_import_batches", `id=eq.${batchId}`, { status: "partial", new_count: batchCount,
+      duplicate_count: registered.length - batchCount, summary: { ...summary, confirmed_at: new Date().toISOString(), result }, updated_at: new Date().toISOString() });
+    await insertRows(rest, "accounting_audit_events", [{ entity_id: entityId, actor_id: profile.id, action: "mercado_pago.release_imported",
+      entity_type: "import_batch", entity_id_text: batchId, new_value: { ...result, report_id: review.report.id, evidence_sha256: review.hash, review_key: plan.key } }]);
+    return result;
+  } catch (error) {
+    await patchRows(rest, "accounting_import_batches", `id=eq.${batchId}`, { status: "partial", summary: { ...summary, verification_pending: true }, updated_at: new Date().toISOString() }).catch(() => undefined);
+    if (error instanceof HttpError && error.status === 409) throw error;
+    throw new HttpError(409, "La aplicacion requiere verificar el lote guardado. Revisa nuevamente antes de repetir; no se modificaron movimientos historicos ni se concilio automaticamente.");
+  }
+}
+
 async function reviewMercadoPagoRelease(rest: RestClient, profile: Profile, entityId: string, original: Awaited<ReturnType<Awaited<ReturnType<typeof releaseReportSession>>["download"]>>) {
   const { report, bytes } = original;
   const accounts = await selectRows(rest, `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&institution=eq.Mercado%20Pago&currency=eq.CLP&active=eq.true&limit=2`);
@@ -1690,7 +1762,9 @@ async function reviewMercadoPagoRelease(rest: RestClient, profile: Profile, enti
     new_value: { report, hash, storage_path: evidencePath, bank_account_id: accounts[0].id, opening: analysis.opening, closing: analysis.closing,
       credits: analysis.credits, debits: analysis.debits, difference: analysis.difference, comparison, errors: analysis.errors, preview_only: true },
   }]);
-  return { ...analysis, hash, evidencePath, checkedAt, comparison };
+  const review: MercadoPagoReleaseReview = { ...analysis, hash, evidencePath, checkedAt, comparison };
+  review.importPlan = await planReleaseImport(review, await mercadoPagoImportContext(rest, entityId));
+  return review;
 }
 
 async function previewImport(rest: RestClient, profile: Profile, payload: JsonRecord) {
@@ -2774,6 +2848,9 @@ async function confirmImport(rest: RestClient, profile: Profile, payload: JsonRe
   }
   const rows = completeRows.filter(row => row.status === "new");
   const summary = asObject(batch.summary);
+  if (batch.source_type === "MERCADO_PAGO" && (await selectRows(rest, `accounting_import_batches?select=id&entity_id=eq.${entityId}&import_profile=eq.${MP_RELEASE_PROFILE}&limit=1`)).length) {
+    throw new HttpError(409, "Esta cuenta usa Liberaciones de Mercado Pago. No mezcles cartolas Excel con el flujo API sin revisar sus coincidencias.");
+  }
   const batchCurrency = String(summary.currency || "CLP").toUpperCase();
   const requestedRate = numeric(payload.exchangeRate);
   if (batchCurrency !== "CLP" && requestedRate <= 0) {
@@ -3285,6 +3362,7 @@ async function previewExactReconciliations(rest: RestClient, payload: JsonRecord
   ]);
   const matches: JsonRecord[] = [];
   for (const transaction of transactions) {
+    if (asObject(transaction.metadata).manual_reconciliation_required === true) continue;
     const incoming = numeric(transaction.amount_clp) > 0;
     const documents = reconciliationDocuments(incoming ? receivables : payables, incoming);
     const transactionAmount = Math.abs(numeric(transaction.amount_clp));
