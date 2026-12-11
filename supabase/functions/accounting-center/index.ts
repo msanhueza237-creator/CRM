@@ -4,6 +4,7 @@ import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.t
 import { buildCheckPortfolio } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
 import { verifyGenericUnpaidSources, assertUnpaidRowsMatch, verifiedUnpaidFormat } from "./facto-unpaid-verification.ts";
+import { reportedPurchaseSources } from "./facto-reported-purchase.ts";
 import {
   buildSuggestedAllocationPlan,
   rankReconciliationCandidates,
@@ -52,7 +53,7 @@ Deno.serve(async (request) => {
   try {
     const rest = getRestClient();
     const route = routeFrom(request.url);
-    if (route === "health") return json({ ok: true, service: "accounting-center", requestId }, 200, request);
+    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", requestId }, 200, request);
 
     if (route === "internal/agent-report" && request.method === "POST") {
       return json(await accountingAgentReport(request, rest), 200, request);
@@ -1824,6 +1825,23 @@ function isFactoSnapshotCurrent(collections: JsonRecord, batch: JsonRecord | nul
   return asOf > cutoff || Boolean(observed && observed > String(batch.created_at));
 }
 
+async function readReportedPurchaseSources(rest: RestClient, entityId: string, preview: FactoExcelPreview, sources: JsonRecord[]) {
+  const folios = [...new Set(preview.rows.filter(row => row.data.document_type === "purchase_invoice"
+    && !sources.some(source => source.source_type === "FACTO" && source.folio === row.data.document_number
+      && source.issued_on === row.data.issued_on && source.document_type === row.data.document_type
+      && normalizeTaxForMatch(source.counterpart_tax_id) === normalizeTaxForMatch(row.data.counterpart_tax_id)
+      && ["validated", "posted"].includes(String(source.status)) && source.data_quality === "validated"))
+    .map(row => String(row.data.document_number)))];
+  if (!folios.length) return [];
+  if (folios.some(folio => !/^\d+$/.test(folio))) throw new HttpError(409, "Folio de compra sin identidad verificable.");
+  const entity = (await selectRows(rest, `accounting_entities?select=tax_id&id=eq.${entityId}&limit=1`))[0];
+  const records: JsonRecord[] = [];
+  for (let offset = 0; offset < folios.length; offset += 50) {
+    records.push(...await selectAllRows(rest, `integration_records?select=id,resource,external_id,payload,observed_at,updated_at&provider=eq.facto&resource=in.(purchase_documents,purchase_document_details)&payload->>document_number=in.(${folios.slice(offset, offset + 50).join(",")})&order=id.asc`));
+  }
+  return reportedPurchaseSources(records, String(entity?.tax_id || ""));
+}
+
 async function previewFactoExcel(rest: RestClient, profile: Profile, payload: JsonRecord) {
   const entityId = requiredUuid(payload.entityId);
   const storagePath = requiredText(payload.storagePath, 800);
@@ -1832,10 +1850,11 @@ async function previewFactoExcel(rest: RestClient, profile: Profile, payload: Js
   const bytes = await downloadStorage(rest, storagePath);
   const fileHash = await sha256Bytes(bytes);
   let preview = await parseFactoExcelWorkbook(bytes, requestedProfile);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = accountingToday();
   if (preview.summary.source_format === "facto_generic_documents_v1" && payload.completeReport === true) {
     const sources = await readSourceDocumentSummaries(path => selectRows(rest, path), entityId);
-    try { preview = verifyGenericUnpaidSources(preview, sources); }
+    const reportedPurchases = await readReportedPurchaseSources(rest, entityId, preview, sources);
+    try { preview = verifyGenericUnpaidSources(preview, sources, reportedPurchases); }
     catch (error) { throw new HttpError(409, error instanceof Error ? error.message : "No se pudo verificar el reporte completo."); }
   }
   let portfolioSummary: JsonRecord = {};
@@ -1967,8 +1986,9 @@ async function revalidateVerifiedUnpaidBatch(rest: RestClient, batch: JsonRecord
   const bytes = await downloadStorage(rest, requiredText(batch.storage_path, 800));
   if (await sha256Bytes(bytes) !== batch.file_hash) throw new HttpError(409, "El archivo original cambio desde la previsualizacion.");
   let original = await parseFactoExcelWorkbook(bytes, "facto_unpaid_documents");
+  const reportedPurchases = await readReportedPurchaseSources(rest, String(batch.entity_id), original, sources);
   try {
-    original = verifyGenericUnpaidSources(original, sources);
+    original = verifyGenericUnpaidSources(original, sources, reportedPurchases);
     assertUnpaidRowsMatch(original, rows);
   } catch (error) {
     throw new HttpError(409, error instanceof Error ? error.message : "La evidencia ya no coincide con la previsualizacion.");
@@ -1981,6 +2001,18 @@ async function revalidateVerifiedUnpaidBatch(rest: RestClient, batch: JsonRecord
       throw new HttpError(409, "El resumen guardado no cuadra con el Excel original.");
     }
   }
+  return reportedPurchases;
+}
+
+async function revalidateFactoCheckBatch(rest: RestClient, batch: JsonRecord, rows: JsonRecord[]) {
+  const bytes = await downloadStorage(rest, requiredText(batch.storage_path, 800));
+  if (await sha256Bytes(bytes) !== batch.file_hash) throw new HttpError(409, "El original de cheques cambio desde la revision.");
+  const original = await parseFactoExcelWorkbook(bytes, String(batch.import_profile));
+  if (original.source_type !== "CHECKS" || original.rows.some(row => row.errors.length)) {
+    throw new HttpError(409, "El original de cheques contiene errores o no corresponde al perfil confirmado.");
+  }
+  try { assertUnpaidRowsMatch(original, rows); }
+  catch { throw new HttpError(409, "La previsualizacion de cheques difiere del archivo original. No se aplicaron cambios."); }
 }
 
 async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: string, payload: JsonRecord) {
@@ -2007,15 +2039,17 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   // A retry needs the complete portfolio, including rows already applied before a network interruption.
   const importRows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batchId}&status=${checks ? "in.(new,imported,duplicate)" : collection ? "in.(new,imported)" : "eq.new"}&order=row_number.asc`);
   if (checks && (!importRows.length || importRows.length !== Number(batch.row_count))) throw new HttpError(409, "El respaldo no contiene todas las filas de cheques. Vuelve a cargar el archivo completo.");
+  if (checks) await revalidateFactoCheckBatch(rest, batch, importRows);
   // Defense in depth for a stale or altered batch summary.
   if (collection && importRows.some((row) => asObject(row.normalized_data).source_format === "facto_generic_documents_v1")) {
     throw new HttpError(409, "El archivo contiene un listado general Facto de solo previsualización. No se actualizarán registros.");
   }
   const sourceDocuments = (await readSourceDocumentSummaries((path) => selectRows(rest, path), entityId))
     .filter((row) => row.source_type === "FACTO");
+  let reportedPurchases: JsonRecord[] = [];
   if (collection && (asObject(batch.summary).source_format === verifiedUnpaidFormat
     || importRows.some(row => asObject(row.normalized_data).source_format === verifiedUnpaidFormat))) {
-    await revalidateVerifiedUnpaidBatch(rest, batch, importRows, sourceDocuments);
+    reportedPurchases = await revalidateVerifiedUnpaidBatch(rest, batch, importRows, sourceDocuments);
   }
   const receivables = await selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entityId}`);
   const payables = await selectAllRows(rest, `accounting_payables?select=*&entity_id=eq.${entityId}`);
@@ -2026,6 +2060,7 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
   let imported = 0;
   let linked = 0;
   let unmatched = 0;
+  let checkReceivableLinksPending = 0;
   let duplicates = 0;
   let adjustmentDocuments = 0;
   let informationalDocuments = 0;
@@ -2077,7 +2112,8 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
         ? direction === "sale" ? receivableBySource.get(String(source.id)) : payableBySource.get(String(source.id))
         : null;
       if (!target) {
-        const created = await ensureFactoWorkbookDocument(rest, entityId, batch, row, data, source);
+        const created = await ensureFactoWorkbookDocument(rest, entityId, batch, row, data, source,
+          reportedPurchases.find(item => item.source_key === data.verified_source_key));
         source = created.source;
         target = created.target;
         if (!sourceDocuments.some((document) => document.id === source!.id)) sourceDocuments.push(source);
@@ -2087,6 +2123,10 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
       if (!target) {
         unmatched += 1;
         continue;
+      }
+      if (["voided", "written_off"].includes(String(target.status)) || target.reported_source_batch_id !== batchId
+        && String(target.reported_at || "") > String(batch.created_at || "9999")) {
+        throw new HttpError(409, "La cuenta corriente cambio durante la importacion. Revisa el reporte antes de reintentar.");
       }
       const reportedPaid = Math.max(0, numeric(data.reported_paid_clp));
       const reportedBalance = Math.max(0, numeric(data.reported_balance_clp));
@@ -2118,6 +2158,7 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
     imported = result.checks;
     linked = result.linkedAllocations;
     unmatched = result.unmatchedAllocations;
+    checkReceivableLinksPending = result.receivableLinksPending;
     processedImportRowIds.push(...importRows.map((row) => String(row.id)));
   } else {
     const profileName = String(batch.import_profile || "facto_cash");
@@ -2223,6 +2264,7 @@ async function confirmFactoExcel(rest: RestClient, profile: Profile, requestId: 
     imported,
     linked,
     unmatched,
+    ...(checks ? { receivable_links_pending: checkReceivableLinksPending } : {}),
     duplicates,
     adjustment_documents: adjustmentDocuments,
     informational_documents: informationalDocuments,
@@ -2438,6 +2480,7 @@ async function consolidateFactoCheckRows(
   const settlementAccount = await expectedBankAccount(rest, entityId, "BancoEstado");
   let linkedAllocations = 0;
   let unmatchedAllocations = 0;
+  let receivableLinksPending = 0;
   let consolidatedChecks = 0;
 
   for (const [sourceBusinessKey, rows] of grouped) {
@@ -2453,10 +2496,12 @@ async function consolidateFactoCheckRows(
         counterpart_tax_id: data.customer_tax_id,
       });
       const receivable = source ? receivableBySource.get(String(source.id)) : null;
-      if (receivable) linkedAllocations += 1;
+      if (source) linkedAllocations += 1;
       else unmatchedAllocations += 1;
+      if (source && !receivable) receivableLinksPending += 1;
       return {
         source_row_id: row.id,
+        source_document_id: source?.id || null,
         source_document_number: data.source_document_number || null,
         customer_tax_id: data.customer_tax_id || null,
         receivable_id: receivable?.id || null,
@@ -2517,7 +2562,7 @@ async function consolidateFactoCheckRows(
     usedCheckIds.add(String(check.id));
     consolidatedChecks += 1;
   }
-  return { checks: consolidatedChecks, linkedAllocations, unmatchedAllocations };
+  return { checks: consolidatedChecks, linkedAllocations, unmatchedAllocations, receivableLinksPending };
 }
 
 async function ensureFactoCheckOpeningReceivables(
@@ -5199,6 +5244,11 @@ function accountingLineBankTransactionId(line: JsonRecord) {
 
 function findFactoSourceDocument(documents: JsonRecord[], data: JsonRecord) {
   if (data.source_format === verifiedUnpaidFormat) {
+    if (data.accounting_review_required === "totals_mismatch" && data.verified_source_key) {
+      const matches = documents.filter(row => row.source_key === data.verified_source_key);
+      if (matches.length > 1) throw new HttpError(409, "La compra tiene mas de una identidad contable. Revisa el reporte.");
+      return matches[0] || null;
+    }
     const source = documents.find(row => row.id === data.verified_source_document_id);
     if (!source) throw new HttpError(409, "El documento verificado ya no esta disponible. Revisa nuevamente el reporte.");
     return source;
@@ -5248,6 +5298,7 @@ async function ensureFactoWorkbookDocument(
   importRow: JsonRecord,
   data: JsonRecord,
   existingSource: JsonRecord | null = null,
+  reportedPurchase?: JsonRecord,
 ) {
   if (isFactoDispatchGuide(data.document_type, data.document_type_label)) {
     throw new HttpError(409, "Una guía de despacho no genera cuentas por cobrar ni por pagar; utiliza la factura relacionada.");
@@ -5263,7 +5314,21 @@ async function ensureFactoWorkbookDocument(
   const fingerprint = await sha256Text([direction, documentType, normalizeDocumentNumber(documentNumber), normalizeTaxForMatch(data.counterpart_tax_id) || normalizeText(data.counterpart_name)].join("|"));
   const sourceKey = `facto-workbook:${direction}:${fingerprint}`;
   const now = new Date().toISOString();
-  const source = existingSource || (await upsertRowsSelected(rest, "accounting_source_documents", [{
+  let source = existingSource;
+  if (data.accounting_review_required) {
+    if (data.accounting_review_required !== "totals_mismatch" || !reportedPurchase
+      || reportedPurchase.source_key !== data.verified_source_key || reportedPurchase.source_id !== data.verified_integration_record_id) {
+      throw new HttpError(409, "Falta evidencia vigente para conservar el saldo de la compra observada.");
+    }
+    if (!source) {
+      // Insert only: a concurrent sync wins the unique key; never overwrite its
+      // validation/posting state or replace taxes with workbook aggregates.
+      const { id: _evidenceId, ...evidence } = reportedPurchase;
+      void _evidenceId;
+      source = (await insertRows(rest, "accounting_source_documents", [{ ...evidence, entity_id: entityId, updated_at: now }]))[0];
+    }
+  }
+  source ||= (await upsertRowsSelected(rest, "accounting_source_documents", [{
     entity_id: entityId,
     source_type: "FACTO",
     source_id: String(importRow.id || ""),
@@ -5308,14 +5373,18 @@ async function ensureFactoWorkbookDocument(
     original_amount_clp: totalClp,
     paid_amount_clp: 0,
     status: "pending",
-    notes: `Creado desde respaldo Facto ${String(batch.file_name || "Excel")}; requiere conciliación bancaria.`,
+    notes: `Creado desde respaldo Facto ${String(batch.file_name || "Excel")}; requiere conciliación bancaria.${data.accounting_review_required ? " Saldo contrastado; desglose contable pendiente de revision." : ""}`,
     updated_at: now,
   };
   const table = direction === "sale" ? "accounting_receivables" : "accounting_payables";
   const counterpart = direction === "sale"
     ? { customer_tax_id: data.counterpart_tax_id || null, customer_name: data.counterpart_name || "Cliente informado por Facto" }
     : { supplier_tax_id: data.counterpart_tax_id || null, supplier_name: data.counterpart_name || "Proveedor informado por Facto" };
-  const [target] = await upsertRowsSelected(rest, table, [{ ...common, ...counterpart }], "entity_id,source_document_id", "*");
+  const current = data.source_format === verifiedUnpaidFormat
+    ? (await selectRows(rest, `${table}?select=*&entity_id=eq.${entityId}&source_document_id=eq.${source.id}&limit=1`))[0] : null;
+  const target = current || (data.source_format === verifiedUnpaidFormat
+    ? (await insertRows(rest, table, [{ ...common, ...counterpart }]))[0]
+    : (await upsertRowsSelected(rest, table, [{ ...common, ...counterpart }], "entity_id,source_document_id", "*"))[0]);
   if (!target) throw new Error("No se pudo crear la cuenta corriente del documento complementario de Facto.");
   return { source, target };
 }

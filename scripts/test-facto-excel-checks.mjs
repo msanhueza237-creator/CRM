@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 import * as XLSX from 'xlsx';
 import { bankMoney, bankIsoDate } from '../supabase/functions/accounting-center/bank-normalizers.ts';
-import { verifiedUnpaidFormat } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
+import { verifiedUnpaidFormat, assertUnpaidRowsMatch } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 
 function functions(source, context, names) {
   context = { verifiedUnpaidFormat, ...context };
@@ -163,6 +163,7 @@ await assert.rejects(confirmFactoExcel({}, {}, 'request', { batchId: 'batch' }),
 assert.ok(writes.every(table => table === 'accounting_checks'), 'no bank movements, payments or journals are created');
 let saved = { id: 'saved', status: 'previewed', row_count: 2, new_count: 2, duplicate_count: 0, error_count: 0, summary: { checks_total: 1 } };
 const previewContext = { ...context, requiredUuid: x => x, requiredText: x => x,
+  accountingToday: () => '2026-09-14',
   factoCheckStatusSummary: parser.factoCheckStatusSummary,
   downloadStorage: async () => new Uint8Array(), sha256Bytes: async () => 'hash',
   parseFactoExcelWorkbook: async () => report, selectRows: async () => [saved], selectAllRows: async () => rows,
@@ -176,6 +177,7 @@ await assert.rejects(previewFactoExcel({}, {}, { entityId: 'entity', storagePath
 const confirmWrites = [];
 batch = { ...batch, status: 'previewed', created_at: '2026-09-14T17:00:00Z', summary: {}, error_count: 0 };
 const completeContext = { ...confirmContext, requestIdToUuid: x => x, consolidateFactoCheckRows,
+  revalidateFactoCheckBatch: async () => {},
   readSourceDocumentSummaries: async () => [],
   selectAllRows: async (_, query) => {
     if (query.startsWith('accounting_import_rows?')) { assert.match(query, /status=in\.\(new,imported,duplicate\)/); return changed; }
@@ -187,6 +189,22 @@ const completeContext = { ...confirmContext, requestIdToUuid: x => x, consolidat
   rpc: async (_, name) => { assert.equal(name, 'accounting_refresh_controls'); return {}; },
 };
 const completeHandler = functions(source, completeContext, ['confirmFactoExcel']);
+const validatedSources = rows.map((row,i) => ({id:`invoice-${i}`,source_type:'FACTO',folio:row.normalized_data.source_document_number,
+  document_type:'sales_invoice',counterpart_tax_id:row.normalized_data.customer_tax_id}));
+const linkedWithoutDebt = await consolidateFactoCheckRows({},'entity','batch5',changed,validatedSources,[],'2026-09-14T16:00:00Z');
+assert.equal(linkedWithoutDebt.linkedAllocations,2);
+assert.equal(linkedWithoutDebt.unmatchedAllocations,0);
+assert.equal(linkedWithoutDebt.receivableLinksPending,2);
+assert.equal(checks[0].metadata.allocations[0].source_document_id,'invoice-0');
+const originalBytes=workbook({ Portada: [['Listado Facto']], Cheques: [header, first, header, second] });
+const revalidationContext={HttpError,assertUnpaidRowsMatch,requiredText:x=>x,downloadStorage:async()=>originalBytes,
+  sha256Bytes:async()=> 'original-hash',parseFactoExcelWorkbook:parser.parseFactoExcelWorkbook};
+const revalidate=functions(source,revalidationContext,['revalidateFactoCheckBatch']).revalidateFactoCheckBatch;
+const originalRows=report.rows.map(row=>({...row,normalized_data:{kind:row.kind,...row.data},validation_errors:[]}));
+await revalidate({}, {file_hash:'original-hash',storage_path:'original',import_profile:report.profile},originalRows);
+await assert.rejects(revalidate({}, {file_hash:'changed',storage_path:'original',import_profile:report.profile},originalRows),/original/);
+const tampered=structuredClone(originalRows);tampered[0].normalized_data.received_on='2026-01-01';
+await assert.rejects(revalidate({}, {file_hash:'original-hash',storage_path:'original',import_profile:report.profile},tampered),/difiere/);
 for (let attempt = 0; attempt < 2; attempt += 1) {
   const result = await completeHandler.confirmFactoExcel({}, { id: 'user' }, 'request', { batchId: 'batch' });
   assert.equal(result.imported, 1);

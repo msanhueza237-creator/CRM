@@ -98,6 +98,7 @@ test('same unconfirmed documents file reopens its preview without duplicate rows
   const readOnly = { summary: { preview_only: true }, rows: [], source_type: 'COLLECTIONS', profile: 'facto_unpaid_documents' };
   let reopened = 0;
   const context = { ...base, requiredText: x => x, downloadStorage: async () => new Uint8Array(), sha256Bytes: async () => 'hash',
+    accountingToday: () => '2026-12-10',
     parseFactoExcelWorkbook: async () => readOnly, selectRows: async () => [saved],
     getFactoExcelPreview: async (_, id) => { assert.equal(id, saved.id); reopened++; return { ...readOnly, batch: saved }; },
   };

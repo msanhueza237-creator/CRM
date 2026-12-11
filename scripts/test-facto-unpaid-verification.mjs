@@ -60,6 +60,7 @@ const batch = { id: 'batch', entity_id: 'entity', file_hash: 'hash', storage_pat
   import_profile: preview.profile, status: 'previewed', row_count: 3, error_count: 0,
   summary: {...verified.summary, portfolio_complete: true, coverage_from: '2026-01-01', coverage_to: '2026-12-04', evidence_sha256: 'hash'} };
 const context = { HttpError, verifiedUnpaidFormat, verifyGenericUnpaidSources, assertUnpaidRowsMatch,
+  readReportedPurchaseSources: async () => [],
   asObject: x => x || {}, requiredDate: x => x, requiredText: x => x, requiredUuid: x => x, numeric: x => Number(x || 0),
   accountingToday: () => '2026-12-04', downloadStorage: async () => bytes, sha256Bytes: async () => 'hash',
   parseFactoExcelWorkbook: parser.parseFactoExcelWorkbook };

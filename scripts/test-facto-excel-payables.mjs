@@ -7,6 +7,7 @@ import { isPostableFactoDocument } from '../supabase/functions/accounting-center
 import { verifiedUnpaidFormat } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 
 function loadFunctions(source, context, names) {
+  context = { verifiedUnpaidFormat, ...context };
   const tree = ts.createSourceFile('test.ts', source, ts.ScriptTarget.Latest, true);
   const pieces = tree.statements.filter(n => ts.isFunctionDeclaration(n) && (!names || names.includes(n.name?.text)));
   const code = ts.transpileModule(pieces.map(n => n.getText(tree).replace(/^export /, '')).join('\n'), {

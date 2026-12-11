@@ -88,6 +88,13 @@ const genericStatus = renderToStaticMarkup(React.createElement(components.Accoun
 assert.match(genericStatus, /Solo previsualización/);
 assert.match(genericStatus, /Revisar respaldo/);
 assert.doesNotMatch(genericStatus, /Pendiente de aplicar|Revisar y aplicar/);
+const retryStatus = renderToStaticMarkup(React.createElement(components.AccountingImportStatus, { ...props, activeView: 'checks',
+  data: { ...data, profile: { permissions: ['import'] }, batches: [{...genericBatch,source_type:'CHECKS',status:'partial',summary:{confirmed_at:'2026-12-10'}}] } }));
+assert.match(retryStatus, /<button[^>]*>.*Revisar<\/button>/);
+const observedReview = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, {
+  preview: {...preview,rows:[{...preview.rows[0],data:{...preview.rows[0].data,accounting_review_required:'totals_mismatch'}}],
+    summary:{...preview.summary,total:1,errors:0}},busy:'',close(){},runAction:props.runAction }));
+assert.match(observedReview,/Saldo verificado; revisar desglose/);
 assert.equal(components.factoImportState({ ...genericBatch, error_count: 1 }).action, 'Revisar errores');
 const genericReview = renderToStaticMarkup(React.createElement(components.FactoExcelPreviewDialog, { preview: { ...preview, batch: genericBatch, summary: { ...preview.summary, preview_only: true, receivables_complete: false } }, busy: '', close() {}, runAction: props.runAction }));
 assert.match(genericReview, /\$150.000/);
