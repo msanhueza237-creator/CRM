@@ -5,6 +5,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { reportPeriod } from "./reportNavigation";
 import { DashboardDetailView } from "./DashboardDetailView";
 import { LoansView } from "./LoansView";
+import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
 import { VerifiedFactoCost } from "./VerifiedFactoCost";
 import { FactoPostingReview } from "./FactoPostingReview";
 import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
@@ -959,6 +960,7 @@ function BankImportView({ data, busy, runAction }: ActionViewProps) {
   }
   const bankBatches = data.batches.filter((batch) => ["SCOTIABANK", "BANCO_ESTADO", "MERCADO_PAGO"].includes(batch.source_type));
   return <div className="accounting-view-stack">
+    {data.profile.permissions.includes("config") ? <MercadoPagoConnectionPanel entityId={data.entity.id} /> : null}
     <section className="panel accounting-bank-reality">
       <div className="accounting-panel-heading"><div><p>Control de tesorería</p><h2>Saldos verificados y Libro Mayor</h2><span>El saldo disponible se muestra como realidad bancaria. La diferencia contable permanece visible hasta importar y clasificar todos los movimientos.</span></div><strong>{clp(bankReality.availableClp)}</strong></div>
       <div className="accounting-bank-reality-grid">{bankReality.accounts.map((account) => <article key={account.key}>

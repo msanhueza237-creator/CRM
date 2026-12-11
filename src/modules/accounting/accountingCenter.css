@@ -32,6 +32,18 @@
   flex-wrap: wrap;
 }
 
+.accounting-mp-connection {
+  padding-block: 20px;
+  border-block: 1px solid var(--accounting-line);
+  min-width: 0;
+}
+
+.accounting-mp-connection .accounting-panel-heading { flex-wrap: wrap; }
+.accounting-mp-connection .accounting-panel-heading > div { min-width: 0; }
+.accounting-mp-connection .ghost-button { min-height: 44px; max-width: 100%; white-space: normal; }
+.accounting-mp-connection .accounting-review-note span { overflow-wrap: anywhere; }
+.accounting-mp-connection .accounting-mp-verified { color: var(--accounting-good); border-color: var(--accounting-good); background: #edf7f0; }
+
 .accounting-source-actions > button,
 .accounting-center-table .small-command {
   max-width: 100%;

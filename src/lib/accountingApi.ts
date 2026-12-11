@@ -22,6 +22,7 @@ import type { AccountingLoan, LoanDraft, LoanPosting, LoanPreview } from "../typ
 import type { CustomerProfitabilityReport } from "../../supabase/functions/_shared/customer-profitability-contract";
 import type { FactoPostingPreview } from "../../supabase/functions/_shared/facto-posting-contract";
 import type { FactoCostReturnInput, FactoCostReturnPreview } from "../../supabase/functions/_shared/facto-cost-return-contract";
+import type { MercadoPagoConnection } from "../../supabase/functions/_shared/mercado-pago-contract";
 
 type RequestOptions = { method?: "GET" | "POST"; body?: unknown; signal?: AbortSignal };
 import type { ManagementCostInput, ManagementCostReview, ManagementCostPreview } from "../../supabase/functions/_shared/management-cost-contract";
@@ -55,6 +56,10 @@ async function accountingRequest<T>(route: string, options: RequestOptions = {})
 
 export function getAccountingBootstrap() {
   return accountingRequest<AccountingBootstrap>("bootstrap");
+}
+
+export function verifyMercadoPagoConnection(entityId: string, signal?: AbortSignal) {
+  return accountingRequest<MercadoPagoConnection>(`mercado-pago/connection?entityId=${encodeURIComponent(entityId)}`, { signal });
 }
 
 export interface ForeignDocumentaryReviewInput {

@@ -1,5 +1,6 @@
 import { buildFactoFreshness } from "./facto-freshness.ts";
 import { parseBankWorkbook } from "./bank-parsers.ts";
+import { checkMercadoPagoConnection, MercadoPagoConnectionError } from "./mercado-pago-connection.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
 import { buildCheckPortfolio } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
@@ -62,6 +63,26 @@ Deno.serve(async (request) => {
     const user = await authenticate(request, rest);
     const profile = await getProfile(rest, user.id);
     if (!profile?.active) throw new HttpError(403, "Tu usuario no está activo en el CRM.");
+
+    if (route === "mercado-pago/connection" && request.method === "GET") {
+      requirePermission(profile, "config");
+      const entityId = requiredUuid(new URL(request.url).searchParams.get("entityId"));
+      const entities = await selectRows(rest, `accounting_entities?select=id&id=eq.${entityId}&active=eq.true&limit=1`);
+      if (!entities.length) throw new HttpError(404, "Empresa contable no encontrada.");
+      try {
+        const result = await checkMercadoPagoConnection(entityId, {
+          accessToken: Deno.env.get("MERCADOPAGO_ACCESS_TOKEN"),
+          userId: Deno.env.get("MERCADOPAGO_USER_ID"),
+          entityId: Deno.env.get("MERCADOPAGO_ENTITY_ID"),
+        });
+        const response = json(result, 200, request);
+        response.headers.set("Cache-Control", "no-store");
+        return response;
+      } catch (error) {
+        if (error instanceof MercadoPagoConnectionError) throw new HttpError(error.status, error.message);
+        throw new HttpError(502, "No se pudo verificar la conexion de Mercado Pago.");
+      }
+    }
 
     if (route === "facto/foreign-review-options" && request.method === "GET") {
       if (profile.role !== "administrador") throw new HttpError(403, "Solo administracion puede validar y vincular estas facturas.");
