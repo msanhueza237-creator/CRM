@@ -1,6 +1,9 @@
 import { buildFactoFreshness } from "./facto-freshness.ts";
 import { parseBankWorkbook } from "./bank-parsers.ts";
 import { checkMercadoPagoConnection, MercadoPagoConnectionError } from "./mercado-pago-connection.ts";
+import { releaseReportSession } from "./mercado-pago-reports.ts";
+import { readReleaseFile } from "./mercado-pago-release-file.ts";
+import { compareReleaseHistory, chileDay } from "./mercado-pago-release.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
 import { buildCheckPortfolio } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
@@ -54,7 +57,7 @@ Deno.serve(async (request) => {
   try {
     const rest = getRestClient();
     const route = routeFrom(request.url);
-    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", requestId }, 200, request);
+    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_review_v1", requestId }, 200, request);
 
     if (route === "internal/agent-report" && request.method === "POST") {
       return json(await accountingAgentReport(request, rest), 200, request);
@@ -88,6 +91,25 @@ Deno.serve(async (request) => {
       if (profile.role !== "administrador") throw new HttpError(403, "Solo administracion puede validar y vincular estas facturas.");
       return json({ operations: await selectAllRows(rest,
         "import_shipments?select=id,reference,title,status,updated_at&status=neq.cancelled&order=created_at.desc,id.asc") }, 200, request);
+    }
+    if ((route === "mercado-pago/reports" && request.method === "GET")
+      || (route === "mercado-pago/reports/review" && request.method === "POST")) {
+      requirePermission(profile, "config");
+      const payload: JsonRecord = request.method === "POST" ? await readJson(request) : { entityId: new URL(request.url).searchParams.get("entityId") };
+      const entityId = requiredUuid(payload.entityId);
+      if (!(await selectRows(rest, `accounting_entities?select=id&id=eq.${entityId}&active=eq.true&limit=1`)).length) throw new HttpError(404, "Empresa contable no encontrada.");
+      try {
+        const session = await releaseReportSession(entityId, {
+          accessToken: Deno.env.get("MERCADOPAGO_ACCESS_TOKEN"), userId: Deno.env.get("MERCADOPAGO_USER_ID"), entityId: Deno.env.get("MERCADOPAGO_ENTITY_ID"),
+        });
+        const result = request.method === "GET" ? { reports: await session.list(), checkedAt: new Date().toISOString(), includesWithdrawals: true }
+          : await reviewMercadoPagoRelease(rest, profile, entityId, await session.download(requiredText(payload.reportId, 30)));
+        const response = json(result, 200, request); response.headers.set("Cache-Control", "no-store"); return response;
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        if (error instanceof MercadoPagoConnectionError) throw new HttpError(error.status, error.message);
+        throw new HttpError(502, "No se pudo completar la revision de Mercado Pago. No se aplicaron movimientos.");
+      }
     }
     if (route === "facto/foreign-documentary-review" && request.method === "POST") {
       if (profile.role !== "administrador") throw new HttpError(403, "Solo administracion puede validar y vincular estas facturas.");
@@ -1640,6 +1662,35 @@ async function syncForeignTrade(rest: RestClient, profile: Profile, requestId: s
     posted: 0,
     policy: "Los datos se consolidaron como evidencia y requieren revisión antes de contabilizar.",
   };
+}
+
+async function reviewMercadoPagoRelease(rest: RestClient, profile: Profile, entityId: string, original: Awaited<ReturnType<Awaited<ReturnType<typeof releaseReportSession>>["download"]>>) {
+  const { report, bytes } = original;
+  const accounts = await selectRows(rest, `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&institution=eq.Mercado%20Pago&currency=eq.CLP&active=eq.true&limit=2`);
+  if (accounts.length !== 1) throw new HttpError(409, "Debe existir una unica cuenta activa Mercado Pago CLP. No se creo ni cambio ninguna cuenta.");
+  const hash = await sha256Bytes(bytes);
+  const evidencePath = `${entityId}/mercado-pago/${report.id}/${hash}.csv`;
+  const upload = await fetch(`${rest.url}/storage/v1/object/accounting-evidence/${evidencePath}`, {
+    method: "POST", headers: { ...serviceHeaders(rest), "Content-Type": "text/csv", "x-upsert": "false" }, body: new Uint8Array(bytes),
+  });
+  if (!upload.ok) {
+    // Immutable originals; on an existing path compare the stored hash instead of overwriting.
+    await upload.body?.cancel();
+    const stored = await downloadStorage(rest, evidencePath).catch(() => null);
+    if (!stored || await sha256Bytes(stored) !== hash) throw new HttpError(502, "No se pudo conservar el original de Mercado Pago.");
+  }
+  let analysis;
+  try { analysis = await readReleaseFile(bytes, report); }
+  catch { throw new HttpError(409, "El original fue conservado, pero su estructura no permite una lectura contable completa."); }
+  const existing = await selectAllRows(rest, `accounting_bank_transactions?select=id,transaction_date,amount,currency,operation_number,reference,metadata,reconciliation_status&entity_id=eq.${entityId}&bank_account_id=eq.${accounts[0].id}&transaction_date=gte.${chileDay(report.beginDate)}&transaction_date=lte.${chileDay(report.endDate)}&order=id.asc`);
+  const comparison = compareReleaseHistory(analysis.rows, existing);
+  const checkedAt = new Date().toISOString();
+  await insertRows(rest, "accounting_audit_events", [{
+    entity_id: entityId, actor_id: profile.id, action: "mercado_pago.release_reviewed", entity_type: "report", entity_id_text: report.id,
+    new_value: { report, hash, storage_path: evidencePath, bank_account_id: accounts[0].id, opening: analysis.opening, closing: analysis.closing,
+      credits: analysis.credits, debits: analysis.debits, difference: analysis.difference, comparison, errors: analysis.errors, preview_only: true },
+  }]);
+  return { ...analysis, hash, evidencePath, checkedAt, comparison };
 }
 
 async function previewImport(rest: RestClient, profile: Profile, payload: JsonRecord) {

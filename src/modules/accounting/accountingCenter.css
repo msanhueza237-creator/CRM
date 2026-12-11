@@ -1902,3 +1902,13 @@
   gap: 12px;
   margin: 12px 0;
 }
+.accounting-mp-reports { border-top: 1px solid var(--border-color, #d5e2e5); margin-top: 20px; padding-top: 20px; min-width: 0; }
+.accounting-mp-report-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin: 16px 0; }
+.accounting-mp-report-controls label { flex: 1 1 260px; min-width: 0; display: grid; gap: 6px; }
+.accounting-mp-report-controls select { width: 100%; min-width: 0; max-width: 100%; min-height: 42px; padding: 8px; font: inherit; border: 1px solid #b8d0d4; border-radius: 6px; background: white; }
+.accounting-mp-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 18px 0; }
+.accounting-mp-totals dt { font-size: 13px; }
+.accounting-mp-totals dd { font-size: 19px; font-weight: 700; margin: 4px 0; overflow-wrap: anywhere; }
+.accounting-mp-reports .accounting-table-wrapper { overflow-x: auto; max-width: 100%; }
+.accounting-mp-reports table { width: 100%; min-width: 560px; }
+.accounting-mp-reports th, .accounting-mp-reports td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #d5e2e5; }

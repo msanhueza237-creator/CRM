@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
 import { verifyMercadoPagoConnection } from "../../lib/accountingApi";
 import type { MercadoPagoConnection } from "../../../supabase/functions/_shared/mercado-pago-contract";
+import { MercadoPagoReportsPanel } from "./MercadoPagoReportsPanel";
 
 export function MercadoPagoConnectionPanel({ entityId }: { entityId: string }) {
   const [connection, setConnection] = useState<MercadoPagoConnection | null>(null);
@@ -40,8 +41,8 @@ export function MercadoPagoConnectionPanel({ entityId }: { entityId: string }) {
     {error ? <p className="accounting-local-error" role="alert"><AlertTriangle size={16} />{error}</p> : null}
     {connection?.status === "verified" ? <div className="accounting-review-note accounting-mp-verified" role="status"><CheckCircle2 size={16} /><span>Cuenta {connection.account?.id} · Chile · Configuracion de reportes verificada</span></div> : null}
     {connection?.status === "not_configured" ? <p className="accounting-table-note" role="status">Credencial y cuenta autorizada: pendientes de configurar en el servidor.</p> : null}
-    {connection?.reports ? <p className="accounting-table-note">Retiros en el reporte: {connection.reports.includesWithdrawals === true ? "incluidos" : connection.reports.includesWithdrawals === false ? "no incluidos" : "sin confirmar"}.</p> : null}
-    <p className="accounting-table-note">Modo: solo consulta · Importacion API: pendiente</p>
+    {connection?.reports ? <p className="accounting-table-note">Reporte anterior de operaciones: retiros {connection.reports.includesWithdrawals === true ? "incluidos" : connection.reports.includesWithdrawals === false ? "no incluidos" : "sin confirmar"}. La revisión de Liberaciones se consulta por separado.</p> : null}
     {connection ? <small>Consulta: {new Date(connection.checkedAt).toLocaleString("es-CL", { timeZone: "America/Santiago" })}</small> : null}
+    <MercadoPagoReportsPanel entityId={entityId} />
   </section>;
 }

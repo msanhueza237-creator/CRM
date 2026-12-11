@@ -141,5 +141,5 @@ test("route uses existing administrator permission, active entity and server-onl
   assert.doesNotMatch(roleSource, /(?:finanzas|vendedor|visualizador):[^\n]*"config"/);
   const page = await readFile(new URL("../src/modules/accounting/MercadoPagoConnectionPanel.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(page, /ACCESS_TOKEN|localStorage|sessionStorage|<input/);
-  assert.match(page, /Importacion API: pendiente/);
+  assert.match(page, /MercadoPagoReportsPanel entityId=/);
 });
