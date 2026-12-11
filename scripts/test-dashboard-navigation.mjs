@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dashboardDetailRows, dashboardDetailLink, exactDocumentLink } from "../src/modules/accounting/dashboardNavigation.ts";
+import { dashboardDetailRows, dashboardDetailLink, exactDocumentLink, pendingSalesNotice, salesPostingStatus } from "../src/modules/accounting/dashboardNavigation.ts";
 import { dashboardSalesPeriodBridge } from "../supabase/functions/accounting-center/dashboard-sales.ts";
 import { readAllRecords } from "../src/lib/readAllRecords.ts";
 
@@ -24,6 +24,23 @@ const analytics = { detail: { ledgerAvailable: true, sales: [...sales, note], le
 ] };
 const rows = (metric, start = from, end = to) => dashboardDetailRows(analytics, metric, start, end);
 const sum = values => values.reduce((total, row) => total + row.amount, 0);
+
+test("Pending sales distinguish ledger incorporation, credit reversals and costs", () => {
+  assert.equal(salesPostingStatus({ posted: false }), "Asiento de venta pendiente en CRM");
+  assert.equal(salesPostingStatus({ posted: false, creditNote: true }), "Reversa de venta pendiente en CRM");
+  assert.equal(salesPostingStatus({ posted: true, creditNote: true }), "Contabilizado en CRM");
+  assert.match(pendingSalesNotice, /no significa que falte el asiento en Facto/);
+  const sample = structuredClone(analytics);
+  sample.detail.sales = [{ ...sales[0], exactCost: true }, { ...note, posted: false }];
+  const pending = dashboardDetailRows(sample, "sales-pending", from, to);
+  assert.deepEqual(pending.map(r => r.status), ["Asiento de venta pendiente en CRM", "Reversa de venta pendiente en CRM"]);
+  assert.equal(sum(pending), 700, "Credit notes remain negative and existing cost does not prove a sales posting");
+  const before = sum(dashboardDetailRows(sample, "sales-result", from, to));
+  sample.detail.sales[0].posted = true;
+  sample.detail.ledger.push(line("new-sale", "income", 0, 1000));
+  assert.equal(sum(dashboardDetailRows(sample, "sales-result", from, to)), before, "Incorporating an existing sale must not increase reported sales");
+  assert.equal(dashboardDetailRows(sample, "sales-pending", from, to).length, 1);
+});
 
 test("The three unposted and fifty uncosted documents are exact, distinct sets", () => {
   assert.equal(rows("sales-pending").length, 3);

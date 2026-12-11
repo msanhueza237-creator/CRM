@@ -4,7 +4,7 @@ import { ArrowUpRight, ArrowRight, Bot, CircleDollarSign, Landmark, Ship, Palett
 import type { AccountingDashboardTotals } from "../../types/accounting";
 import { useAuth } from "../auth/AuthContext";
 import { incomeReportLink } from "../accounting/reportNavigation";
-import { dashboardDetailLink, exactDocumentLink, type DashboardMetric } from "../accounting/dashboardNavigation";
+import { dashboardDetailLink, exactDocumentLink, pendingSalesNotice, salesPostingStatus, type DashboardMetric } from "../accounting/dashboardNavigation";
 import { stages, useDashboardOverview } from "./useDashboardOverview";
 import { InventoryOverview } from "./InventoryOverview";
 import { SalesComparison } from "./SalesComparison";
@@ -144,7 +144,7 @@ export function DashboardPage() {
           <Result to={detailTo("sales-result")} label={hasSalesBridge ? "Ventas netas en resultado" : "Ventas netas"} value={money(result?.sales)} detail={hasSalesAdjustments ? "Incluye las regularizaciones indicadas" : undefined} />
           <Result to={detailTo("sales-credit")} label="Notas de crédito de venta" value={deduction(result?.salesCreditNotes)} detail="Ya descontadas de ventas netas" />
           {!!result?.salesCreditPriorInvoiceDocuments && <Result to={detailTo("credit-prior-invoices")} label="De ellas, sobre facturas de períodos anteriores" value={deduction(result?.salesCreditPriorInvoices)} detail={`${number(result.salesCreditPriorInvoiceDocuments)} notas ya incluidas en ventas netas; no se descuentan nuevamente`} />}
-          {hasPendingSales && <div className="overview-sales-breakdown"><Result to={detailTo("sales-ledger")} label="Contabilizadas en CRM" value={money(result?.salesLedger)} /><Result to={detailTo("sales-pending")} label={`Asiento pendiente en CRM · ${number(result?.salesPendingDocuments)} documentos`} value={money(result?.salesPending)} /><p>Incluidas en ventas. Su asiento puede existir en Facto sin haberse incorporado al CRM.</p></div>}
+          {hasPendingSales && <div className="overview-sales-breakdown"><Result to={detailTo("sales-ledger")} label="Contabilizadas en CRM" value={money(result?.salesLedger)} /><Result to={detailTo("sales-pending")} label={`Asiento de venta pendiente en CRM · ${number(result?.salesPendingDocuments)} documentos`} value={money(result?.salesPending)} /><p>{pendingSalesNotice}</p></div>}
           <Result to={detailTo((result?.salesCostMissingDocuments || 0) > 0 ? "cost-missing" : "costs")} label="Costo de ventas" value={money(result?.costs)} detail={(result?.salesCostMissingDocuments || 0) > 0 ? `${number(result?.salesCostMissingDocuments)} documento(s) con costo pendiente en CRM` : undefined} />
           {!!result?.costCreditNotes && <Result to={detailTo("costs")} label="Ajustes de costo por notas de crédito" value={money(-result.costCreditNotes)} detail="Ya incluidos en el costo de ventas" />}
           {!!result?.creditNoteCostPending && <Result to={detailTo("credit-cost-review")} label="Costos de notas de crédito por verificar" value={`${number(result.creditNoteCostPending)} notas`} detail="Revisar factura y reversa en Facto" />}
@@ -176,7 +176,7 @@ export function DashboardPage() {
           <strong className="overview-purchase-amount">{money(document.netClp)}<small>netos CLP</small></strong><ArrowUpRight size={16} />
         </Link></li>)}</ul>
       </details>}
-      {recentSales.length > 0 && <div className="overview-recent-sales"><h3>Últimas ventas registradas</h3>{recentSales.map(sale => <Link key={sale.id} to={exactDocumentLink(sale.id, sale.issuedOn)}><span><strong>Documento {sale.folio}</strong><small>Emisión {date(sale.issuedOn)} · {sale.posted ? "Contabilizado en CRM" : "Asiento pendiente en CRM"}</small></span><strong>{money(sale.netClp)} netos</strong><ArrowUpRight size={16} /></Link>)}</div>}
+      {recentSales.length > 0 && <div className="overview-recent-sales"><h3>Últimas ventas registradas</h3>{recentSales.map(sale => <Link key={sale.id} to={exactDocumentLink(sale.id, sale.issuedOn)}><span><strong>Documento {sale.folio}</strong><small>Emisión {date(sale.issuedOn)} · {salesPostingStatus(sale)}</small></span><strong>{money(sale.netClp)} netos</strong><ArrowUpRight size={16} /></Link>)}</div>}
       {analytics && <div className="overview-quality"><Link to={dashboardDetailLink("cost-confirmed", analytics.from, analytics.to)}><FileCheck2 size={17} /> Costo exacto: {number(analytics.costCoverage.salesWithExactCost)} de {number(analytics.costCoverage.totalSalesDocuments)} facturas <ArrowUpRight size={15} /></Link><span>{analytics.basis === "ledger" ? "Base contable" : "Base documental o mixta"} · No equivale a caja disponible</span></div>}
       {(analytics?.warnings || []).map(warning => <p className="overview-data-note" key={warning}>{warning}</p>)}
     </section>}

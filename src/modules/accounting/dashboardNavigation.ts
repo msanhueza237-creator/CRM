@@ -1,7 +1,7 @@
 import type { AccountingDashboardAnalytics } from "../../types/accounting";
 
 export const dashboardMetrics = {
-  "sales-pending": "Documentos con asiento pendiente en CRM",
+  "sales-pending": "Asientos de venta pendientes de incorporar al CRM",
   "cost-missing": "Ventas con costo pendiente en CRM",
   "cost-confirmed": "Ventas con costo confirmado",
   "credit-cost-review": "Notas de credito con costo o reversa por verificar",
@@ -38,6 +38,12 @@ export function exactDocumentLink(id: string, issuedOn?: string) {
 }
 export type DetailRow = { key: string; sourceId?: string; date: string; issuedOn?: string; label: string; counterpart: string; status: string; amount: number | null };
 
+export const pendingSalesNotice = "Ventas y notas de credito ya incluidas en el resultado documental. Pendiente en CRM no significa que falte el asiento en Facto. Los costos se revisan por separado.";
+export function salesPostingStatus(row: { posted: boolean; creditNote?: boolean }) {
+  if (row.posted) return "Contabilizado en CRM";
+  return row.creditNote ? "Reversa de venta pendiente en CRM" : "Asiento de venta pendiente en CRM";
+}
+
 // Membership comes from the same ledger/document evidence as the dashboard,
 // never from a text search or the presence of an unrelated payment/cost entry.
 export function dashboardDetailRows(analytics: AccountingDashboardAnalytics, metric: DashboardMetric, from: string, to: string): DetailRow[] | null {
@@ -67,7 +73,7 @@ export function dashboardDetailRows(analytics: AccountingDashboardAnalytics, met
   const documentRow = (row: typeof detail.sales[number], recognized = false): DetailRow => ({
     key: `source:${row.id}`, sourceId: row.id, date: recognized ? row.recognizedOn : row.issuedOn, issuedOn: row.issuedOn,
     label: `${row.creditNote ? "Nota de credito" : "Documento"} ${row.folio}`, counterpart: row.counterpart,
-    status: row.posted ? "Contabilizado en CRM" : "Asiento pendiente en CRM", amount: row.netClp,
+    status: salesPostingStatus(row), amount: row.netClp,
   });
   const ledger = (types: string[]) => detail.ledger.filter(row => inPeriod(row.date) && types.includes(row.accountType)).map(row => ({
     key: `line:${row.id}`, sourceId: row.sourceId || undefined, date: row.date, issuedOn: row.issuedOn || undefined,
