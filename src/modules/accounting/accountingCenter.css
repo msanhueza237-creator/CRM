@@ -1388,6 +1388,23 @@
 .accounting-balance-result.balanced { border-left-color: var(--accounting-good); }
 .accounting-balance-result.negative { border-left-color: var(--accounting-danger); background: #fff5f3; }
 
+.accounting-balance-report .accounting-center-table .accounting-report-total td { position: static; }
+.accounting-balance-report .accounting-center-table td:nth-child(n+3) {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.accounting-balance-report details { margin-top: 16px; }
+.accounting-balance-report summary { cursor: pointer; font-weight: 700; }
+.accounting-balance-report details p { line-height: 1.5; margin: 12px 0; }
+@media (min-width: 721px) {
+  .accounting-balance-report .accounting-center-table th:nth-child(n+3) { text-align: right; }
+  .accounting-balance-report .accounting-center-table td:nth-child(2) { min-width: 210px; }
+  .accounting-balance-report .accounting-treasury-reconciliation { grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); }
+}
+@media (max-width: 720px) {
+  .accounting-balance-report .accounting-center-table td:empty { display: none; }
+}
+
 .accounting-treasury-reconciliation {
   grid-column: 1 / -1;
   display: grid;

@@ -3,6 +3,7 @@ import { factoHistoryStatus } from "./factoSyncStatus";
 import { Component, FormEvent, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { reportPeriod } from "./reportNavigation";
+import { headings, prepareBalance, type Balance } from "../../lib/balance8";
 import { DashboardDetailView } from "./DashboardDetailView";
 import { LoansView } from "./LoansView";
 import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
@@ -1436,23 +1437,93 @@ function ReportsView({ data }: { data: AccountingBootstrap }) {
   const [from, setFrom] = useState(initialPeriod.from);
   const [to, setTo] = useState(initialPeriod.to);
   const [accountId, setAccountId] = useState(data.accounts.find((row) => row.allows_posting)?.id || "");
-  const [report, setReport] = useState<AccountingReport | null>(null);
+  const [generated, setGenerated] = useState<{ key: string; report: AccountingReport; balance?: Balance } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const title = reportTitle(kind);
-  async function generate() { setBusy(true); setError(""); try { setReport(await getAccountingReport({ entityId: data.entity.id, kind, from, to, accountId: kind === "ledger" ? accountId : undefined })); } catch (caught) { setError(caught instanceof Error ? caught.message : "No se pudo generar el informe."); } finally { setBusy(false); } }
-  return <div className="accounting-view-stack"><section className="panel accounting-report-controls"><div className="accounting-panel-heading"><div><p>Informes derivados del libro</p><h2>Centro de informes</h2><span>Las cifras no se ingresan manualmente: se reconstruyen desde asientos contabilizados y movimientos bancarios importados.</span></div></div><div className="accounting-form-grid report"><label>Informe<select value={kind} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="balance8">Balance de 8 columnas</option><option value="trial">Balance de comprobación y saldos</option><option value="income">Estado de Resultados</option><option value="cashflow">Flujo de Caja bancario</option><option value="journal">Libro Diario</option><option value="ledger">Libro Mayor</option></select></label>{kind === "ledger" ? <label>Cuenta<select value={accountId} onChange={(event) => setAccountId(event.target.value)}>{data.accounts.filter((row) => row.allows_posting).map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}</select></label> : null}<label>Desde<input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></label><label>Hasta<input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></label><button className="primary-button" disabled={busy} type="button" onClick={() => void generate()}>{busy ? <LoaderCircle className="spin" size={17} /> : <Scale size={17} />} Generar</button></div>{error ? <div className="accounting-local-error">{error}</div> : null}</section>{report ? <section className="panel"><div className="accounting-panel-heading"><div><p>{date(from)} al {date(to)}</p><h2>{title}</h2><span className="accounting-provisional-note">Informe provisional mientras el período permanezca abierto.</span></div><div className="accounting-export-actions"><button className="ghost-button" type="button" onClick={() => void exportAccountingExcel(report, title)}><Download size={17} /> Excel</button><button className="ghost-button" type="button" onClick={() => void exportAccountingPdf(report, title)}><Download size={17} /> PDF</button></div></div>{report.kind === "balance8" && report.summary ? <BalanceReportSummary report={report} /> : null}<ReportTable report={report} /></section> : null}</div>;
+  const key = [data.entity.id, kind, from, to, kind === "ledger" ? accountId : ""].join("|");
+  const current = generated?.key === key ? generated : null;
+  const balance = current?.balance;
+
+  async function generate() {
+    setGenerated(null);
+    setError("");
+    if (!from || !to || from > to) {
+      setError("Revise las fechas del período.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const report = await getAccountingReport({ entityId: data.entity.id, kind, from, to, accountId: kind === "ledger" ? accountId : undefined });
+      if (report.kind !== kind) throw new Error("El informe recibido no corresponde a la selección.");
+      // Conservar el detalle para revisión aunque la cuadratura impida exportar.
+      if (kind === "balance8") setGenerated({ key, report });
+      const balance = kind === "balance8" ? prepareBalance(report, data, from, to) : undefined;
+      setGenerated({ key, report, balance });
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "No se pudo generar el informe.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function download(format: "pdf" | "excel") {
+    if (!current) return;
+    setBusy(true);
+    setError("");
+    try {
+      const exportFile = format === "pdf" ? exportAccountingPdf : exportAccountingExcel;
+      await exportFile(current.report, title, balance);
+    } catch {
+      setError("No se pudo descargar el archivo. Vuelva a intentarlo.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="accounting-view-stack"><section className="panel accounting-report-controls"><div className="accounting-panel-heading"><div><p>Informes derivados del libro</p><h2>Centro de informes</h2><span>Las cifras no se ingresan manualmente: se reconstruyen desde asientos contabilizados y movimientos bancarios importados.</span></div></div><div className="accounting-form-grid report"><label>Informe<select value={kind} disabled={busy} onChange={(event) => setKind(event.target.value as typeof kind)}><option value="balance8">Balance de 8 columnas</option><option value="trial">Balance de comprobación y saldos</option><option value="income">Estado de Resultados</option><option value="cashflow">Flujo de Caja bancario</option><option value="journal">Libro Diario</option><option value="ledger">Libro Mayor</option></select></label>{kind === "ledger" ? <label>Cuenta<select value={accountId} disabled={busy} onChange={(event) => setAccountId(event.target.value)}>{data.accounts.filter((row) => row.allows_posting).map((row) => <option key={row.id} value={row.id}>{row.code} · {row.name}</option>)}</select></label> : null}<label>Desde<input type="date" required value={from} disabled={busy} onChange={(event) => setFrom(event.target.value)} /></label><label>Hasta<input type="date" required value={to} disabled={busy} onChange={(event) => setTo(event.target.value)} /></label><button className="primary-button" disabled={busy} type="button" onClick={() => void generate()}>{busy ? <LoaderCircle className="spin" size={17} /> : <Scale size={17} />} Generar</button></div>{error ? <div role="alert" className="accounting-local-error">{error}</div> : null}</section>
+    {current && <section className="panel">
+      <div className="accounting-panel-heading">
+        <div>
+          <p>{date(from)} al {date(to)}</p>
+          <h2>{title}</h2>
+          {balance && <p>{balance.company} · RUT {balance.rut} · CLP</p>}
+          <span className="accounting-provisional-note">Informe provisorio mientras el período permanezca abierto.</span>
+        </div>
+        {(kind !== "balance8" || balance) && <div className="accounting-export-actions">
+          <button className="ghost-button" disabled={busy} type="button" onClick={() => void download("excel")}><Download size={17} /> Excel</button>
+          <button className="ghost-button" disabled={busy} type="button" onClick={() => void download("pdf")}><Download size={17} /> PDF</button>
+        </div>}
+      </div>
+      {balance ? <BalanceReportSummary balance={balance} /> : <ReportTable report={current.report} />}
+    </section>}
+  </div>;
 }
 
-function BalanceReportSummary({ report }: { report: AccountingReport }) {
-  const summary = report.summary!;
-  const bankReality = summary.bankReality;
-  return <div className="accounting-balance-summary">
-    <div className="accounting-balance-result"><span>Pérdidas del período</span><strong>{clp(summary.losses)}</strong></div>
-    <div className="accounting-balance-result"><span>Ganancias del período</span><strong>{clp(summary.gains)}</strong></div>
-    <div className={`accounting-balance-result principal ${summary.netResult < 0 ? "negative" : ""}`}><span>Resultado neto</span><strong>{summary.resultType === "profit" ? `Ganancia ${clp(summary.netResult)}` : summary.resultType === "loss" ? `Pérdida ${clp(Math.abs(summary.netResult))}` : clp(0)}</strong></div>
-    <div className={`accounting-balance-result ${summary.balanced ? "balanced" : "negative"}`}><span>Cuadratura</span><strong>{summary.balanced ? "Balance cuadrado" : `Diferencia ${clp(summary.presentationDifference)}`}</strong></div>
-    {bankReality ? <div className="accounting-treasury-reconciliation"><div><span>Disponible bancario verificado</span><strong>{clp(bankReality.availableClp)}</strong><small>Control de tesorería al {date(bankReality.asOf)}</small></div><div><span>Bancos según Libro Mayor</span><strong>{clp(bankReality.ledgerClp)}</strong><small>Diferencia pendiente: {clp(bankReality.varianceClp)}</small></div><p><ShieldCheck size={16} /> La diferencia bancaria se informa para supervisión y no se convierte en ganancia o pérdida sin sus movimientos de respaldo.</p></div> : null}
+function BalanceReportSummary({ balance }: { balance: Balance }) {
+  const { rows, footer, money, net, treasury, bankNote } = balance;
+  return <div className="accounting-balance-report">
+    <div className="accounting-balance-summary">
+      <div className="accounting-balance-result"><span>Pérdidas del período</span><strong>{money(footer[0].values[6])}</strong></div>
+      <div className="accounting-balance-result"><span>Ganancias del período</span><strong>{money(footer[0].values[7])}</strong></div>
+      <div className={`accounting-balance-result principal ${net < 0 ? "negative" : ""}`}><span>{footer[1].name}</span><strong>{money(Math.abs(net))}</strong></div>
+      <div className="accounting-balance-result balanced"><span>Cuadratura</span><strong>Balance cuadrado</strong></div>
+      <div className="accounting-treasury-reconciliation">
+        {treasury.map(([label,value],i) => <div key={label}><span>{i === 0 ? "Disponible bancario verificado" : label}</span><strong>{money(value)}</strong></div>)}
+        <p><ShieldCheck size={16} /> {bankNote}</p>
+      </div>
+    </div>
+    <Table headers={headings}>
+      {[...rows, ...footer].map((row,i) => <tr className={i >= rows.length ? "accounting-report-total" : undefined} key={i}>
+        <td data-label={headings[0]}>{"code" in row ? String(row.code) : ""}</td>
+        <td data-label={headings[1]}>{row.name}</td>
+        {row.values.map((v,j) => <td data-label={headings[j+2]} key={j}>{v ? balance.format(v) : "-"}</td>)}
+      </tr>)}
+    </Table>
+    {balance.notes.length > 0 && <details>
+      <summary>Partidas por revisar ({balance.notes.length})</summary>
+      {balance.notes.map(note => <p key={note.title}><strong>{note.title}.</strong> {note.body}</p>)}
+    </details>}
   </div>;
 }
 
