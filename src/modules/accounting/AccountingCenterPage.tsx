@@ -4,6 +4,9 @@ import { Component, FormEvent, useEffect, useRef, useState, type ErrorInfo, type
 import { Link, useSearchParams } from "react-router-dom";
 import { reportPeriod } from "./reportNavigation";
 import { headings, prepareBalance, type Balance } from "../../lib/balance8";
+import { MonthlyVatView } from "./MonthlyVatView";
+import { readVat } from "../../lib/monthlyVatApi";
+import { vatAnnex } from "../../lib/monthlyVat";
 import { DashboardDetailView } from "./DashboardDetailView";
 import { LoansView } from "./LoansView";
 import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
@@ -117,6 +120,7 @@ const views: Array<{ id: AccountingView; label: string; icon: typeof Landmark }>
   { id: "cost-review", label: "Costos de gestion", icon: FileCheck2 },
   { id: "banks", label: "Bancos", icon: Landmark },
   { id: "reconcile", label: "Conciliación", icon: ClipboardCheck },
+  { id: "vat", label: "IVA y F29", icon: ReceiptText },
   { id: "receivables", label: "Por cobrar", icon: CircleDollarSign },
   { id: "payables", label: "Por pagar", icon: ReceiptText },
   { id: "checks", label: "Cheques", icon: FileCheck2 },
@@ -212,6 +216,7 @@ export function AccountingCenterPage() {
           {activeView === "loans" ? <LoansView data={data} refresh={refresh} /> : null}
           {activeView === "periods" ? <PeriodsView data={data} isAdmin={user?.role === "administrador"} busy={busy} runAction={runAction} /> : null}
           {activeView === "reports" ? <ReportsView data={data} /> : null}
+          {activeView === "vat" ? <MonthlyVatView key={data.entity.id} data={data} refresh={refresh} /> : null}
           {activeView === "controls" ? <ControlsView data={data} busy={busy} runAction={runAction} /> : null}
         </>
       ) : null}
@@ -1459,6 +1464,15 @@ function ReportsView({ data }: { data: AccountingBootstrap }) {
       // Conservar el detalle para revisión aunque la cuadratura impida exportar.
       if (kind === "balance8") setGenerated({ key, report });
       const balance = kind === "balance8" ? prepareBalance(report, data, from, to) : undefined;
+      if (balance) {
+        try {
+          const months=await readVat(data.entity.id,from,to);
+          balance.tax=vatAnnex(months,from,to,data.bankTransactions);
+          if (!balance.tax) balance.notes.push({title:"Sin anexo tributario",body:"No hay F29 registrados para meses completos del intervalo."});
+        } catch {
+          balance.notes.push({title:"Conciliación tributaria no disponible",body:"No fue posible verificar los formularios de este corte. Consultar IVA y F29 antes de interpretar el pasivo."});
+        }
+      }
       setGenerated({ key, report, balance });
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "No se pudo generar el informe.");
@@ -1508,6 +1522,7 @@ function BalanceReportSummary({ balance }: { balance: Balance }) {
       <div className="accounting-balance-result"><span>Ganancias del período</span><strong>{money(footer[0].values[7])}</strong></div>
       <div className={`accounting-balance-result principal ${net < 0 ? "negative" : ""}`}><span>{footer[1].name}</span><strong>{money(Math.abs(net))}</strong></div>
       <div className="accounting-balance-result balanced"><span>Cuadratura</span><strong>Balance cuadrado</strong></div>
+      <p style={{gridColumn:"1 / -1"}}>La cuadratura es aritmética. El IVA débito fiscal no representa por sí solo deuda exigible. <Link to="?view=vat">Revisar IVA y F29</Link></p>
       <div className="accounting-treasury-reconciliation">
         {treasury.map(([label,value],i) => <div key={label}><span>{i === 0 ? "Disponible bancario verificado" : label}</span><strong>{money(value)}</strong></div>)}
         <p><ShieldCheck size={16} /> {bankNote}</p>
@@ -1520,6 +1535,7 @@ function BalanceReportSummary({ balance }: { balance: Balance }) {
         {row.values.map((v,j) => <td data-label={headings[j+2]} key={j}>{v ? balance.format(v) : "-"}</td>)}
       </tr>)}
     </Table>
+    {balance.tax && <div>{balance.tax.notes.map(note=><p key={note.title}><strong>{note.title}.</strong> {note.body}</p>)}</div>}
     {balance.notes.length > 0 && <details>
       <summary>Partidas por revisar ({balance.notes.length})</summary>
       {balance.notes.map(note => <p key={note.title}><strong>{note.title}.</strong> {note.body}</p>)}

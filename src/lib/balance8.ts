@@ -1,3 +1,4 @@
+import type { vatAnnex } from "./monthlyVat";
 import type { AccountingBootstrap, AccountingReport, AccountingReportRow } from "../types/accounting";
 
 export const groups = ["Cuentas", "Sumas", "Saldos", "Inventario", "Resultado"];
@@ -105,6 +106,11 @@ export function prepareBalance(report: AccountingReport, data: Pick<AccountingBo
     });
     return entries.length ? [{ title, body: [...entries, action].join(" ") }] : [];
   });
+  const vat = rows.filter(r=>["vat_credit","vat_debit"].includes(r.classification));
+  if (vat.length) notes.push({title:"IVA según Libro Mayor",body:vat.map(r=>{
+    const value=r.values[2]-r.values[3];
+    return r.name+": "+money(Math.abs(value))+(value>0?" deudor":value<0?" acreedor":"")+".";
+  }).join(" ")+" La cuadratura aritmética no acredita deuda exigible ni pagos. Cotejar con F29, DIN, Tesorería y cartolas. Solo los asientos contabilizados modifican el balance."});
   // Tesorería devuelve el control actual, no una reconstrucción histórica del intervalo.
   const bank = summary.bankReality;
   const treasury: [string, number][] = [];
@@ -123,6 +129,7 @@ export function prepareBalance(report: AccountingReport, data: Pick<AccountingBo
   }
   return {
     rows, footer, digits, income, treasury, bankNote, notes, net,
+    tax: null as ReturnType<typeof vatAnnex>,
     amount: (v: number) => v / scale,
     format: (v: number) => format.format(v / scale), money,
     company: data.entity.legal_name, rut: data.entity.tax_id,

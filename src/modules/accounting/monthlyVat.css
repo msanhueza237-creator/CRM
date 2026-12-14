@@ -1,0 +1,38 @@
+.vat-view, .vat-view .panel, .vat-view form, .vat-view fieldset { min-width:0; max-width:100%; }
+.vat-view .panel { display:grid; grid-template-columns:minmax(0,1fr); gap:16px; }
+.vat-view :is(h2,h3,p) { margin:0; }
+.vat-view h2 { font-size:20px; }
+.vat-view h3, .vat-view legend { font-size:16px; font-weight:700; }
+.vat-view p,.vat-view span,.vat-view code { font-size:14px; line-height:1.5; overflow-wrap:anywhere; }
+.vat-view fieldset { display:grid; gap:14px; border:0; border-block:1px solid #d5e0df; padding:16px 0; margin:0; }
+.vat-view fieldset button { justify-self:start; }
+.vat-view .vat-bar, .vat-fields, .vat-summary { display:flex; flex-wrap:wrap; gap:14px; align-items:end; }
+.vat-view .vat-bar>div:first-child { flex:1 1 300px; }
+.vat-view :is(label:not(.vat-upload,.vat-check),.vat-summary>div) { display:grid; gap:6px; min-width:0; font-weight:600; font-size:14px; }
+.vat-fields label { flex:1 1 155px; }
+.vat-view :is(input:not([type=checkbox],[type=file]),select) { min-width:0; max-width:100%; padding:8px; border:1px solid #b9ccce; border-radius:5px; background:white; color:inherit; width:100%; min-height:40px; }
+.vat-view .vat-check { display:flex; gap:10px; align-items:center; font-size:14px; }
+.vat-view .vat-check input { width:18px; height:18px; flex:none; }
+.vat-view :is(.vat-warn,[role=alert]) { color:#91410d; background:#fff6e7; padding:9px; }
+.vat-view .vat-upload { position:relative; overflow:hidden; cursor:pointer; }
+.vat-upload:focus-within { outline:2px solid currentColor; outline-offset:3px; }
+.vat-upload input { opacity:0; position:absolute; inset:0; cursor:pointer; width:100%; }
+.vat-summary { border-block:1px solid #d5e0df; padding:16px 0; }
+.vat-summary>div { flex:1 1 175px; }
+.vat-summary strong { font-size:19px; }
+.vat-view .vat-scroll { overflow:auto; }
+.vat-view .vat-scroll table { display:table; min-width:100%; width:max-content; border-collapse:collapse; }
+.vat-scroll :is(th,td) { padding:11px; text-align:right; font-size:14px; font-variant-numeric:tabular-nums; border-bottom:1px solid #d5e0df; white-space:nowrap; }
+.vat-scroll th:first-child { text-align:left; }
+.vat-scroll th button { padding:4px 0; color:#006861; text-decoration:underline; font-weight:700; background:none; border:0; cursor:pointer; }
+.vat-scroll .vat-current { background:#e2f3ef; }
+.vat-scroll thead { background:#f2f6f7; }
+.vat-preview { display:grid; gap:14px; grid-template-columns:minmax(0,1fr); }
+@media(max-width:720px) {
+ .vat-view .vat-scroll :is(tbody,thead) { display:table-row-group; }
+ .vat-view .vat-scroll tr { display:table-row; }
+ .vat-view .vat-scroll :is(td,th) { display:table-cell; }
+ .vat-summary>div { flex-basis:132px; }
+ .vat-summary strong { font-size:16px; }
+ .vat-view :is(.primary-button,.ghost-button) { white-space:normal; min-height:42px; }
+}

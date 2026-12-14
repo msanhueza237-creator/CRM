@@ -1,5 +1,5 @@
 export type AccountingRole = "administrador" | "finanzas" | "vendedor" | "visualizador";
-export type AccountingView = "dashboard" | "detail" | "accounts" | "ledger" | "facto" | "banks" | "reconcile" | "receivables" | "payables" | "checks" | "loans" | "periods" | "reports" | "controls" | "cost-review";
+export type AccountingView = "dashboard" | "detail" | "accounts" | "ledger" | "facto" | "banks" | "reconcile" | "receivables" | "payables" | "checks" | "loans" | "periods" | "reports" | "controls" | "cost-review" | "vat";
 
 export interface AccountingEntity {
   id: string;

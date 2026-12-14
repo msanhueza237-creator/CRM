@@ -115,5 +115,28 @@ export function balanceWorkbook(b: Balance) {
   detail("Alcance del control", b.bankNote);
   if (b.notes.length) section("Partidas por revisar");
   for (const note of b.notes) detail(note.title, note.body);
+  if(b.tax){
+    const tax=book.addWorksheet("IVA y F29",{
+      views:[{state:"frozen",ySplit:3,xSplit:1,showGridLines:false}],
+      pageSetup:{orientation:"landscape",paperSize:9,fitToPage:true,fitToWidth:1,fitToHeight:0,printTitlesRow:"1:3"},
+    });
+    tax.columns=b.tax.headings.map((_,i)=>({width:i===0?14:i===11?22:18}));
+    function paragraph(s:string) {
+      const r=tax.addRow([s]);
+      tax.mergeCells(r.number,1,r.number,12);
+      r.getCell(1).alignment={wrapText:true,vertical:"middle"};
+      r.height=15*Math.ceil(s.length/145)+10;
+    }
+    paragraph(b.company+" · "+b.rut+" · Conciliación tributaria en pesos · Provisorio");
+    paragraph(b.period+" · Sin información: s/i");
+    band(tax.addRow(b.tax.headings),dark,white);
+    for(const values of b.tax.rows){
+      const r=tax.addRow(values.map(v=>v??"s/i"));
+      r.height=20;
+      r.eachCell(c=>{if(typeof c.value==="number") c.numFmt="#,##0.00##;(#,##0.00##);0";});
+    }
+    for(const note of b.tax.notes)paragraph(note.title+": "+note.body);
+    for(const line of b.tax.lines)paragraph(line);
+  }
   return book;
 }

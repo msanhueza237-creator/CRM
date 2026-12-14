@@ -117,6 +117,44 @@ export function balancePdf(b: Balance) {
     for (const phrase of body) { text(start,pos,phrase,9.6,false,gray); pos+=12; }
     pos += 9;
   }
+  if (b.tax) {
+    const {headings,rows,notes,lines}=b.tax;
+    const widths=[49,67,62,70,70,70,69,60,65,61,60,90];
+    for(let offset=0;offset<rows.length;offset+=12) {
+      pdf.addPage();
+      header("Conciliación tributaria mensual");
+      fill(left,78,width,20,ink);
+      let x=left;
+      headings.forEach((label,i)=>{
+        text(x+widths[i]/2,91,label,8,true,white,"center",widths[i]-5);
+        x+=widths[i];
+      });
+      let py=98;
+      for(const row of rows.slice(offset,offset+12)){
+        if((py-98)%34===0)fill(left,py,width,17,fog);
+        x=left;
+        row.forEach((value,i)=>{
+          const numeric=typeof value==="number";
+          const label=numeric?value.toLocaleString("es-CL",{maximumFractionDigits:4}):value??"s/i";
+          text(numeric?x+widths[i]-4:x+4,py+11,label,8,i===0,i===0?teal:ink,numeric?"right":"left",widths[i]-7);
+          x+=widths[i];
+        });
+        py+=17;
+      }
+      py+=14;
+      text(left,py,"s/i: sin información de respaldo. Cifras en pesos chilenos.",8.5,false,gray);
+      py+=17;
+      for (const note of notes) {
+        text(left,py,note.title,10,true,teal);
+        py+=13;
+        for (const part of wrap(note.body,width,9)){text(left,py,part,9);py+=11;}
+        py+=6;
+      }
+      for(const phrase of lines) {
+        for(const part of wrap(phrase,width,8.7)){text(left,py,part,8.7,false,gray);py+=11;}
+      }
+    }
+  }
   const count = pdf.getNumberOfPages();
   for (let i=1; i<=count; i++) {
     pdf.setPage(i);
