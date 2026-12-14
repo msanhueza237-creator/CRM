@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
+import { scotiabankIdentity } from "../supabase/functions/accounting-center/scotiabank-identity.ts";
 import {
   bancoEstadoStatementRange,
   bankIsoDate,
@@ -494,6 +495,31 @@ assert.equal(bankIsoDate("13/03", bancoEstadoRange), "2026-03-13");
 assert.equal(bankMoney("$204.250"), 204250);
 assert.equal(bankMoney("$5,000,000"), 5000000);
 assert.equal(bankMoney("US$1,25"), 1.25);
+
+const scotiaLine = [
+  ["Nombre Empresa", "Empresa de prueba"], ["Número Línea", "001234567"],
+  ["Fecha Consulta", "14-12-2026"], ["Moneda", "USD"],
+  ["Fecha Desde", "01-12-2026"], ["Fecha Hasta", "11-12-2026"],
+  ["Retenciones", "0"], ["Monto Autorizado", "101.25"], ["Monto Utilizado", ""],
+  ["Saldo Disponible", "101.25"],
+];
+const identifyLine = metadata => scotiabankIdentity([
+  ...metadata,
+  ["Fecha", "Descripción", "Sucursal", "N° Doc.", "Cargos", "Abonos", "Saldo"],
+  ["11-12-2026", "Abono", "", "", "", "100", "101.25"],
+], metadata.length);
+const replaceField = (key, value) => scotiaLine.map(row => row[0] === key ? [key, value] : row);
+assert.deepEqual(identifyLine(scotiaLine), { currency: "USD", account_hint: "001234567", requires_existing_account: true });
+assert.equal(identifyLine(replaceField("Monto Utilizado", 0)).currency, "USD");
+assert.equal(identifyLine(scotiaLine.map(row => row[0] === "Monto Utilizado" ? [row[0]] : row)).currency, "USD");
+assert.throws(() => identifyLine(replaceField("Moneda", "CLP")), /vacío: monto utilizado/);
+assert.throws(() => identifyLine(scotiaLine.filter(row => row[0] !== "Monto Utilizado")), /ausente o ambiguo/);
+assert.throws(() => identifyLine([...scotiaLine, ["Monto Utilizado", "0"]]), /ausente o ambiguo/);
+assert.throws(() => identifyLine([...scotiaLine, ["Número Cuenta", "1234567"]]), /mezcla/);
+assert.throws(() => identifyLine(scotiaLine.map(row => row[0] === "Monto Utilizado" ? [...row, "123"] : row)), /valores adicionales/);
+for (const key of ["Número Línea", "Moneda", "Fecha Desde", "Saldo Disponible", "Monto Autorizado"]) {
+  assert.throws(() => identifyLine(replaceField(key, "")), /vacío/);
+}
 
 const reconciliationTransaction = {
   amountClp: 1_500_000,
