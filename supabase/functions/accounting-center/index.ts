@@ -59,7 +59,7 @@ Deno.serve(async (request) => {
   try {
     const rest = getRestClient();
     const route = routeFrom(request.url);
-    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_import_v1", bankStatementVersion: "verified_closing_v1", requestId }, 200, request);
+    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_import_v1", bankStatementVersion: "verified_closing_v2", requestId }, 200, request);
 
     if (route === "internal/agent-report" && request.method === "POST") {
       return json(await accountingAgentReport(request, rest), 200, request);
@@ -1903,17 +1903,36 @@ async function existingBankDuplicateRows(rest: RestClient, entityId: string, ban
       if (!operation || row.balance == null || row.balance === "" || !Number.isFinite(Number(row.balance))) return "";
       return `${bankSemanticKey(row)}|${operation}|${Number(row.balance).toFixed(4)}`;
     };
-    const incoming = new Set(validRows.filter(row => !duplicateRows.has(numeric(row.row_number))).map(identity).filter(Boolean));
+    const remaining = validRows.filter(row => !duplicateRows.has(numeric(row.row_number)));
+    const incoming = new Set(remaining.map(identity).filter(Boolean));
     if (!incoming.size) return duplicateRows;
     const peers = await selectAllRows(rest,
       `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&id=neq.${bankAccount.id}&ledger_account_id=eq.${bankAccount.ledger_account_id}&institution=eq.${encodeURIComponent(String(bankAccount.institution))}&currency=eq.${bankAccount.currency}`,
     );
     if (peers.length) {
       const otherRows = await selectAllRows(rest,
-        `accounting_bank_transactions?select=transaction_date,description,operation_number,amount,currency,balance&entity_id=eq.${entityId}&bank_account_id=in.(${peers.map(row => row.id).join(",")})&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=neq.ignored&order=id.asc`,
+        `accounting_bank_transactions?select=id,transaction_date,description,operation_number,amount,currency,balance&entity_id=eq.${entityId}&bank_account_id=in.(${peers.map(row => row.id).join(",")})&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=neq.ignored&order=id.asc`,
       );
-      if (otherRows.some(row => incoming.has(identity(row)))) {
-        throw new HttpError(409, "Hay movimientos con la misma fecha, operación, descripción, monto y saldo en otra cuenta del mismo mayor. Revisa las cuentas antes de importar la cartola.");
+      const conflicts = otherRows.filter(row => incoming.has(identity(row)));
+      if (conflicts.length) {
+        // Rolling statements can repeat a previously reviewed cross-account pair.
+        // Require both the excluded copy and its one active original, not just the amount.
+        const excluded = await selectAllRows(rest,
+          `accounting_bank_transactions?select=transaction_date,description,operation_number,amount,currency,balance,metadata&entity_id=eq.${entityId}&bank_account_id=eq.${bankAccount.id}&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=eq.ignored&metadata->>duplicate_reason=eq.verified_statement_overlap&order=id.asc`,
+        );
+        const reviewed = new Set<string>();
+        for (const row of remaining) {
+          const key = identity(row);
+          const originals = conflicts.filter(candidate => identity(candidate) === key);
+          if (!originals.length) continue;
+          const copies = excluded.filter(copy => identity(copy) === key && originals[0].id &&
+            asObject(copy.metadata).duplicate_of === originals[0].id);
+          if (originals.length !== 1 || copies.length !== 1 || reviewed.has(key)) {
+            throw new HttpError(409, "Hay movimientos con la misma fecha, operación, descripción, monto y saldo en otra cuenta del mismo mayor. Revisa las cuentas antes de importar la cartola.");
+          }
+          reviewed.add(key);
+          duplicateRows.add(Math.trunc(numeric(row.row_number)));
+        }
       }
     }
   }
@@ -3069,6 +3088,7 @@ async function proposeReconciliation(rest: RestClient, payload: JsonRecord) {
   const transactionId = requiredUuid(payload.transactionId);
   const transaction = (await selectRows(rest, `accounting_bank_transactions?select=*&id=eq.${transactionId}&limit=1`))[0];
   if (!transaction) throw new HttpError(404, "Movimiento bancario no encontrado.");
+  if (transaction.reconciliation_status === "ignored") throw new HttpError(409, "Movimiento excluido de conciliación. Actualiza la cartola.");
   const entityId = String(transaction.entity_id);
   const incoming = Number(transaction.amount_clp) > 0;
   const previousReconciliations = await selectRows(
@@ -3128,6 +3148,7 @@ async function confirmReconciliation(rest: RestClient, profile: Profile, payload
   if (!links.length) throw new HttpError(400, "Selecciona al menos un documento para conciliar.");
   const transaction = (await selectRows(rest, `accounting_bank_transactions?select=*&id=eq.${transactionId}&limit=1`))[0];
   if (!transaction) throw new HttpError(404, "Movimiento bancario no encontrado.");
+  if (transaction.reconciliation_status === "ignored") throw new HttpError(409, "Movimiento excluido de conciliación. Actualiza la cartola.");
   const entityId = String(transaction.entity_id);
   const transactionAmount = Math.abs(Number(transaction.amount_clp));
   const expectedTargetType = Number(transaction.amount_clp) > 0 ? "receivable" : "payable";

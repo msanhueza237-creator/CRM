@@ -111,23 +111,43 @@ test('No automatic adjustment from a shared ledger, partial or uncertain evidenc
 });
 test('An exact overlap in another account blocks the batch without merging; ordinary reimports stay idempotent',async()=>{
   const incoming={transaction_date:'2026-09-01',operation_number:'567',amount:-100,balance:560,currency:'CLP',description:'TEF',row_number:12,fingerprint:'a'};
-  let peer={...incoming,id:'row',fingerprint:'b'}, same=[];
+  let peer={...incoming,id:'row',fingerprint:'b'}, same=[], excluded=[];
   const check=handler(['existingBankDuplicateRows','bankSemanticKey','bankOperationKey','meaningfulBankReference'],{
     asObject:x=>x,requiredUuid:x=>x,numeric:money,normalizeText:x=>x,normalizeDocumentNumber:x=>String(x||''),
     HttpError:class extends Error { constructor(status,message){super(message);this.status=status;} },
     selectAllRows:async(_,q)=>{
       if(q.startsWith('accounting_bank_accounts?')){assert.match(q,/ledger_account_id=eq.ledger/);return [{id:'peer'}];}
+      if(q.includes('reconciliation_status=eq.ignored')){
+        assert.match(q,/bank_account_id=eq.bank&.*metadata->>duplicate_reason=eq.verified_statement_overlap/);
+        return excluded;
+      }
       assert.match(q,/reconciliation_status=neq.ignored/);
       return q.includes('bank_account_id=in.(peer)')?[peer]:same;
     }
   });
   const run=()=>check({},'entity',{id:'bank',institution:'Scotiabank',ledger_account_id:'ledger',currency:'CLP'},[incoming],true);
   await assert.rejects(run,e=>e.status===409);
+  excluded=[{...incoming,metadata:{duplicate_of:'wrong'}}];
+  await assert.rejects(run,e=>e.status===409);
+  excluded=[{...incoming,metadata:{duplicate_of:'row'}}];
+  assert.deepEqual([...(await run())],[12]);
+  await assert.rejects(check({},'entity',{id:'bank',institution:'Scotiabank',ledger_account_id:'ledger',currency:'CLP'},
+    [incoming,{...incoming,row_number:13}],true),e=>e.status===409);
   for(const changed of [{balance:null},{balance:570},{operation_number:'0'},{amount:100},{currency:'USD'},{description:'OTHER'}]){
     peer={...incoming,...changed};assert.equal((await run()).size,0);
   }
   same=[{...incoming,id:'same'}];peer={...incoming};
   assert.deepEqual([...(await run())],[12]);
+});
+test('A stale reconciliation screen cannot propose or confirm an excluded copy',async()=>{
+  for(const name of ['proposeReconciliation','confirmReconciliation']){
+    const fn=handler([name],{
+      asObject:x=>x,requiredUuid:x=>x,selectRows:async()=>[{reconciliation_status:'ignored'}],
+      HttpError:class extends Error {constructor(status,message){super(message);this.status=status;}},
+    });
+    const input={transactionId:'tx',links:[{targetId:'doc'}]};
+    await assert.rejects(name==='proposeReconciliation'?fn({},input):fn({},{},input),e=>e.status===409);
+  }
 });
 const code=ts.transpileModule(tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='confirmBankBalance').getText(tree),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('Actual confirmation handler sends USD amount and conversion without creating journals or payments',async()=>{
