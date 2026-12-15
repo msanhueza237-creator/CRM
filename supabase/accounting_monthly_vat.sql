@@ -46,6 +46,12 @@ begin
     'bankId',v.bank_id,'bankDate',b.transaction_date,'bankValid',coalesce(b.currency='CLP' and b.debit=(v.form->>'payable')::numeric
       and b.amount_clp=-b.debit and b.reconciliation_status<>'ignored' and b.transaction_date>=(v.form->>'filed')::date,false),
     'proof',v.proof,'entry',v.entry_id,'status',j.status,
+    'dinReview',case when v.entry_id is not null then (
+      select ev.new_value->'dinReview' from public.accounting_audit_events ev
+      where ev.entity_id=v.entity_id and ev.entity_type='vat_month' and ev.entity_id_text=v.period::text
+        and ev.action='vat.draft' and ev.new_value->>'entry_id'=v.entry_id::text
+        and ev.new_value ? 'dinReview' limit 1
+    ) end,
     'priorDebit',coalesce((select sum(x.debit) from ledger x where x.m<ms.m),0),
     'priorCredit',coalesce((select sum(x.credit) from ledger x where x.m<ms.m),0),
     'bookDebit',coalesce(l.debit+l.cleared_d,0),'bookCredit',coalesce(l.credit+l.cleared_c,0),
@@ -68,6 +74,7 @@ declare
  prev public.accounting_vat_months%rowtype; tx uuid; documents jsonb; evidence jsonb;
  num integer:=0; debit numeric; credits numeric; iva numeric; amount numeric;
  a uuid; c uuid; payable uuid; draft uuid; lines jsonb;
+ review jsonb; review_note text;
 begin
  if actor is null or not public.accounting_has_permission('accounting.ledger.view')
     or p_action is null or p_action not in ('import','evidence','draft')
@@ -79,6 +86,10 @@ begin
    where id=p_entity and active and functional_currency='CLP' for update;
  if rut is null then raise exception 'Empresa no disponible.'; end if;
  for item in select value from jsonb_array_elements(p_items) loop
+  review:=null; review_note:=null;
+  if item ? 'dinReview' and p_action<>'draft' then
+   raise exception 'La revisión DIN solo corresponde a un borrador de cierre.';
+  end if;
   if coalesce(item->>'month','') !~ '^[0-9]{4}-(0[1-9]|1[0-2])$' then raise exception 'Período no válido.'; end if;
   m:=((item->>'month')||'-01')::date;
   cutoff:=(m+interval '1 month - 1 day')::date;
@@ -141,7 +152,27 @@ begin
     debit:=(f->>'debit')::numeric; credits:=(f->>'credits')::numeric; iva:=(f->>'vat')::numeric;
     select coalesce(sum((x->>'amount')::numeric),0) into amount from jsonb_array_elements(prev.dins) x;
     t:=public.accounting_vat_review(p_entity,m,cutoff)->0;
-    if debit<=0 or amount<>(f->>'imports')::numeric or (t->>'priorDebit')::numeric<>0 or (t->>'bookDebit')::numeric<>debit
+    -- La diferencia deja constancia en la auditoría, sin editar el pago ni aumentar el crédito.
+    if item ? 'dinReview' then
+     if public.current_role()::text is distinct from 'administrador'
+       or public.accounting_has_permission('accounting.reconcile') is not true
+       or public.accounting_has_permission('accounting.entry.post') is not true then
+       raise exception 'Solo Administración puede dejar una diferencia DIN en revisión.';
+     end if;
+     review:=item->'dinReview';
+     review_note:=btrim(review->>'reason');
+     if jsonb_array_length(prev.dins)<>1 or (f->>'imports')::numeric<=0 or amount<=(f->>'imports')::numeric
+       or jsonb_typeof(review->'reason') is distinct from 'string'
+       or length(review_note) not between 12 and 180 or review_note ~ '[[:cntrl:]]'
+       or length(regexp_replace(review_note,'[[:space:]]','','g'))<8
+       or (review-'reason') is distinct from jsonb_build_object(
+         'number',prev.dins->0->>'number','paidVat',amount,'appliedVat',(f->>'imports')::numeric)
+       then raise exception 'Verifica la DIN, el crédito del F29 y el motivo de la diferencia.'; end if;
+     review:=jsonb_build_object('number',prev.dins->0->>'number','paidVat',amount,
+       'appliedVat',(f->>'imports')::numeric,'pending',amount-(f->>'imports')::numeric,'reason',review_note);
+    end if;
+    if debit<=0 or (amount<>(f->>'imports')::numeric and review is null)
+      or (t->>'priorDebit')::numeric<>0 or (t->>'bookDebit')::numeric<>debit
       or (t->>'priorCredit')::numeric<>(f->>'carry')::numeric
       or (t->>'bookCredit')::numeric<>credits-(f->>'carry')::numeric
       or exists(select 1 from public.accounting_journal_entries e where e.entity_id=p_entity and e.status not in ('reversed','voided')
@@ -158,13 +189,15 @@ begin
      lines:=lines||jsonb_build_array(jsonb_build_object('account_id',payable,'credit_clp',iva));
     end if;
     draft:=public.accounting_create_journal_entry(jsonb_build_object('entity_id',p_entity,'entry_date',cutoff,
-     'reference','F29 '||(f->>'folio'),'description','Cierre IVA '||(f->>'month')||' según F29, sin pago',
+     'reference','F29 '||(f->>'folio'),'description','Cierre IVA '||(f->>'month')||' según F29, sin pago'||
+       case when review is null then '' else '. DIN '||(review->>'number')||': excedente en revisión' end,
      'idempotency_key','vat-close:'||(f->>'month'),'status','draft','lines',lines),actor);
     update public.accounting_vat_months set entry_id=draft,updated_by=actor,updated_at=now(),version=version+1 where entity_id=p_entity and period=m;
    end if;
   end if;
-  insert into public.accounting_audit_events(entity_id,actor_id,action,entity_type,entity_id_text,previous_value,new_value)
-   select p_entity,actor,'vat.'||p_action,'vat_month',m::text,to_jsonb(prev),to_jsonb(v)
+  insert into public.accounting_audit_events(entity_id,actor_id,action,entity_type,entity_id_text,previous_value,new_value,reason)
+   select p_entity,actor,'vat.'||p_action,'vat_month',m::text,to_jsonb(prev),
+     to_jsonb(v)||case when review is null then '{}'::jsonb else jsonb_build_object('dinReview',review) end,review_note
    from public.accounting_vat_months v where entity_id=p_entity and period=m;
   num:=num+1;
  end loop;

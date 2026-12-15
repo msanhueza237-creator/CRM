@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
-import {parseCompact, taxNotes, candidatePayment, closureBlocks,vatAnnex} from '../src/lib/monthlyVat.ts';
+import {parseCompact, taxNotes, candidatePayment, closureBlocks,vatAnnex,reviewableDin,reviewForDraft} from '../src/lib/monthlyVat.ts';
 
 const db = new PGlite();
 const admin = randomUUID(), viewer = randomUUID();
@@ -102,6 +102,76 @@ try {
   await q('select accounting_post_journal_entry($1)',[result.entry]);
   ok((await jan()).status,'posted');ok((await jan()).bookDebit,1000);
   ok((await review())[1].priorDebit,0);ok((await review())[1].priorCredit,0);
+  const february=async()=>(await review())[1];
+  const din={number:'12345679-1',paid:'2026-02-07',amount:312.63,proof:'Comprobante sintético'};
+  const docs={month:feb.month,version:1,dins:[din],bankId:null,proof:null};
+  const identity={month:feb.month,version:2};
+  const reason='Verificado pago por DIN. Solo se utiliza el crédito declarado.';
+  const override={number:din.number,paidVat:din.amount,appliedVat:300,reason};
+  await reject(save('draft',{...identity,version:1,dinReview:override}),/Verifica la DIN/);
+  await reject(save('evidence',{...docs,dinReview:override}),/solo corresponde/);
+  await save('evidence',docs);
+  const before=await february();
+  ok(reviewForDraft(before,reason),override);
+  ok(reviewForDraft(before,'   '),null);
+  ok(reviewableDin({...before,dins:[din,din]}),null);
+  ok(reviewableDin({...before,dins:[{...din,amount:299}]}),null);
+  ok(reviewableDin({...before,form:{...feb,imports:0}}),null);
+  ok(closureBlocks(before,reason).length,2);
+  await reject(save('draft',{...identity,dinReview:override}),/Revisar/);
+  const febEntry=(await q('select accounting_create_journal_entry($1) as id',[{...fixture,entry_date:'2026-02-10'}]))[0].id;
+  await q('select accounting_post_journal_entry($1)',[febEntry]);
+  ok(closureBlocks(await february()).length,1);
+  ok(closureBlocks(await february(),reason),[]);
+  ok(closureBlocks({...await february(),priorCredit:1},reason).length,1);
+  await reject(save('draft',identity),/Revisar/);
+  for (const bad of [{number:'12345678-1'},{appliedVat:301},{paidVat:313},{reason:'breve'},{pending:0}]) {
+    await reject(save('draft',{...identity,dinReview:{...override,...bad}}),/Verifica la DIN/);
+  }
+  await db.exec("set vat.profile='vendedor'");
+  await reject(save('draft',{...identity,dinReview:override}),/permiso/);
+  await db.exec("set vat.profile='finanzas'");
+  await reject(save('draft',{...identity,dinReview:override}),/Administración/);
+  await db.exec("set vat.profile='administrador'");
+  await reject(save('draft',{...identity,version:1,dinReview:override}),/cambió/);
+  ok(await save('draft',{...identity,dinReview:override}),1);
+  const draft=await february();
+  ok(draft.status,'draft');
+  ok(draft.dins,[din]);
+  ok(draft.dinReview,{...override,pending:12.63});
+  ok(draft.form.imports,300);
+  ok(taxNotes([draft],'2026-02-01','2026-02-28').some(x=>x.body.includes('12,63')),true);
+  await reject(save('draft',{...identity,version:draft.version,dinReview:override}),/existe/);
+  await reject(save('evidence',{...docs,version:draft.version,dins:[]}),/vinculado/);
+  await q('select accounting_post_journal_entry($1)',[draft.entry]);
+  ok((await february()).dinReview,draft.dinReview);
+  ok((await february()).bookCredit,600);
+  ok((await february()).bookDebit,1000);
+  await db.exec('reset role');
+  const lines=await q('select a.classification,l.debit_clp::int dr,l.credit_clp::int cr from accounting_journal_lines l join accounting_accounts a on l.account_id=a.id where l.entry_id=$1',[draft.entry]);
+  ok(Object.fromEntries(lines.map(l=>[l.classification,l.dr-l.cr])),{vat_debit:1000,vat_credit:-600,taxes_payable:-400});
+  ok((await q("select count(*)::int n from accounting_audit_events where action='vat.draft' and reason=$1 and actor_id=$2",[reason,admin]))[0].n,1);
+  // The confirmed credit exceeds sales VAT. Only the sales VAT is cleared.
+  await db.exec('set role authenticated');
+  const third={...f,month:'2026-03',filed:'2026-04-10',folio:'7654322',credits:1250,remaining:250,vat:0,total:80,payable:80};
+  await save('import',third);
+  const thirdId={month:third.month,version:2};
+  const thirdDin={...din,number:'12345680-1',paid:'2026-03-07'};
+  await save('evidence',{...recon,month:third.month,dins:[thirdDin]});
+  const tEntry=(await q('select accounting_create_journal_entry($1) as id',[{...fixture,entry_date:'2026-03-08',lines:[
+    {account_id:accounts.vat_debit,credit_clp:1000},{account_id:accounts.vat_credit,debit_clp:1250},
+    {account_id:accounts.payables,credit_clp:250}]}]))[0].id;
+  await q('select accounting_post_journal_entry($1)',[tEntry]);
+  const next=async()=>(await q("select accounting_vat_review($1,'2026-03-01','2026-04-30') as months",[entity]))[0].months;
+  const thirdReview=reviewForDraft((await next())[0],reason);
+  ok(await save('draft',{...thirdId,dinReview:thirdReview}),1);
+  const thirdDraft=(await next())[0];
+  ok(thirdDraft.status,'draft');
+  await q('select accounting_post_journal_entry($1)',[thirdDraft.entry]);
+  const [march,april]=await next();
+  ok([march.status,march.dinReview.pending,april.priorCredit,april.priorDebit],['posted',12.63,250,0]);
+  await db.exec('reset role');
+  ok((await q('select count(*)::int n from accounting_journal_lines where entry_id=$1',[march.entry]))[0].n,2);
   ok((await q('select reconciliation_status from accounting_bank_transactions where id=$1',[tx.id]))[0].reconciliation_status,'unmatched');
   console.log('IVA mensual: '+checks+' controles correctos.');
 } finally {await db.close();}

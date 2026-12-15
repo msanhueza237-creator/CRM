@@ -28,6 +28,9 @@
 .vat-scroll .vat-current { background:#e2f3ef; }
 .vat-scroll thead { background:#f2f6f7; }
 .vat-preview { display:grid; gap:14px; grid-template-columns:minmax(0,1fr); }
+.vat-din-review { display:grid; gap:10px; min-width:0; padding:12px 16px; border-left:3px solid #b57719; background:#fff6e6; color:#694311; overflow-wrap:anywhere; }
+.vat-din-review .vat-check { align-items:flex-start; }
+.vat-din-review input:not([type=checkbox]) { width:100%; min-width:0; }
 @media(max-width:720px) {
  .vat-view .vat-scroll :is(tbody,thead) { display:table-row-group; }
  .vat-view .vat-scroll tr { display:table-row; }

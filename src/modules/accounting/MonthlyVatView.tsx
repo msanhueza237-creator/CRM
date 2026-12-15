@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Calculator, ExternalLink, FileUp, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { AccountingBootstrap } from "../../types/accounting";
-import { candidatePayment, closureBlocks, dinTotal, type Din, type TaxForm, type TaxMonth } from "../../lib/monthlyVat";
+import { candidatePayment, closureBlocks, dinTotal, reviewableDin, reviewForDraft, type Din, type TaxForm, type TaxMonth } from "../../lib/monthlyVat";
 import { readVat, updateVat } from "../../lib/monthlyVatApi";
 import "./monthlyVat.css";
 
@@ -101,7 +101,9 @@ export function MonthlyVatView({data,refresh}:Props) {
               <td>{money(m.form.vat)}</td><td>{money(m.form.remaining)}</td>
               <td>{m.bankValid?"Vinculada":m.form.payable?"Por revisar":"Sin monto"}</td>
               <td>{m.proof?money(m.proof.debt)+" al "+m.proof.date:"Sin respaldo"}</td>
-              <td>{m.status?statusNames[m.status]:closureBlocks(m).length?"Por revisar":"Listo para borrador"}</td></>}
+              <td>{m.status?statusNames[m.status]:closureBlocks(m).length?"Por revisar":"Listo para borrador"}
+                {m.dinReview && <div className="vat-warn">DIN en revisión: {money(m.dinReview.pending)}</div>}
+              </td></>}
           </tr>)}</tbody></table></div>
       </>}
     </section>
@@ -115,9 +117,14 @@ function MonthDetail({month:m,form:f,data,busy,change}:{month:TaxMonth;form:TaxF
   const [proof,setProof]=useState(m.proof);
   const [confirmed,setConfirmed]=useState(false);
   const [ack,setAck]=useState(false);
+  const [defer,setDefer]=useState(false);
+  const [reason,setReason]=useState("");
   const rows=data.bankTransactions.filter(tx=>candidatePayment(f,tx));
-  const issues=closureBlocks(m);
   const dirty=bankId!==(m.bankId??"") || JSON.stringify(proof)!==JSON.stringify(m.proof) || JSON.stringify(dins)!==JSON.stringify(m.dins);
+  const eligible=!dirty && data.profile.role==="administrador" &&
+    ["reconcile","entry","post"].every(p=>data.profile.permissions.includes(p)) ? reviewableDin(m) : null;
+  const review=eligible && defer ? reviewForDraft(m,reason) : null;
+  const issues=closureBlocks(m,review?.reason);
   const identity={month:f.month,version:m.version};
   const edit=(i:number,delta:Partial<Din>)=>setDins(dins.map((item,j)=>i===j?{...item,...delta}:item));
   return <section id="vat-detail" className="panel vat-detail" style={{scrollMarginTop:105}}>
@@ -168,12 +175,28 @@ function MonthDetail({month:m,form:f,data,busy,change}:{month:TaxMonth;form:TaxF
       </fieldset>
     </form>
     <h3>Cierre mensual de IVA</h3>
+    {m.dinReview && <div className="vat-din-review">
+      <strong>DIN {m.dinReview.number} · {money(m.dinReview.pending)} en revisión</strong>
+      <p>IVA pagado: {money(m.dinReview.paidVat)} · Crédito declarado: {money(m.dinReview.appliedVat)}</p>
+      <p>Motivo: {m.dinReview.reason}</p>
+    </div>}
+    {eligible && <div className="vat-din-review">
+      <strong>DIN {eligible.number} · IVA pagado {money(eligible.paidVat)}</strong>
+      <label className="vat-check"><input type="checkbox" disabled={busy} checked={defer} onChange={e=>{setDefer(e.target.checked);setAck(false);}}/>
+        Usar solo {money(eligible.appliedVat)} del F29 y dejar {money(eligible.paidVat-eligible.appliedVat)} en revisión.
+      </label>
+      {defer && <label>Motivo y referencia del respaldo
+        <input required disabled={busy} minLength={12} maxLength={180} value={reason}
+          onChange={e=>{setReason(e.target.value);setAck(false);}}/>
+        {!review && <span>Indica el motivo en al menos 12 caracteres.</span>}
+      </label>}
+    </div>}
     {m.entry?<Link to="?view=ledger">Ver en Contabilidad · {statusNames[m.status??""]}</Link>:<>
       {issues.length>0 && <p className="vat-warn">{issues.join(" · ")}</p>}
       {!issues.length && <>
         <p>Debe: IVA débito fiscal {money(f.debit)}. Haber: IVA crédito fiscal {money(f.debit-f.vat)} e impuestos por pagar {money(f.vat)}.</p>
         <label className="vat-check"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> Revisé los respaldos y el arrastre. Crear solo un borrador, sin pago.</label>
-        <button className="ghost-button" type="button" disabled={dirty || !ack || busy || !data.profile.permissions.includes("entry")} onClick={()=>void change("draft",identity)}><Calculator size={16}/> Generar borrador de cierre</button>
+        <button className="ghost-button" type="button" disabled={dirty || !ack || busy || !data.profile.permissions.includes("entry")} onClick={()=>void change("draft",review?{...identity,dinReview:review}:identity)}><Calculator size={16}/> Generar borrador de cierre</button>
       </>}
     </>}
   </section>;
