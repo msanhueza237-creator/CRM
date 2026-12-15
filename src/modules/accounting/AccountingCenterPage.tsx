@@ -1084,6 +1084,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
   const candidates = proposal?.candidates || [];
   const visibleCandidates = proposal && selected ? reconciliationDocumentCandidates({
     proposalCandidates: candidates,
+    transaction: proposal.transaction,
     receivables: data.receivables,
     payables: data.payables,
     incoming: selected.amount_clp > 0,
@@ -1098,7 +1099,15 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
   );
   const selectedTotal = Object.values(allocations).reduce((sum, value) => sum + Math.max(0, parseLocalizedNumber(value)), 0);
   const remainingAmount = proposal?.remainingAmount || 0;
-  const allocationErrors = Object.entries(allocations).some(([targetId, value]) => parseLocalizedNumber(value) > number(candidateDocuments.get(targetId)?.balance_clp) + 0.5);
+  const allocationErrors = Object.entries(allocations).some(([targetId, value]) => {
+    const document = candidateDocuments.get(targetId);
+    const amount = parseLocalizedNumber(value);
+    if (document?.status === "paid" && amount > 0) {
+      return amount !== remainingAmount || selectedTotal !== amount
+        || !visibleCandidates.some((candidate) => candidate.targetId === targetId);
+    }
+    return amount > number(document?.balance_clp) + 0.5;
+  });
   const invalidTotal = selectedTotal > remainingAmount + 0.5;
   const payrollEmployee = selected && selected.amount_clp < 0 ? identifyPayrollEmployee(selected.description) : null;
   const postedPayrollDuplicate = selected ? matchingPostedPayrollDuplicate(selected, data.bankTransactions) : null;
@@ -1258,7 +1267,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
               <span>Emitido {date(document.issued_on)} · vence {date(document.due_on)} · saldo {clp(document.balance_clp)}</span>
               <div className="accounting-match-evidence">{candidate.evidence.map((item) => <small key={item}>{item}</small>)}</div>
             </div>
-            <label className={`accounting-allocation-input ${overBalance ? "invalid" : ""}`}><span>Monto a asignar</span><input aria-invalid={overBalance} inputMode="numeric" type="text" value={allocations[candidate.targetId] || ""} placeholder={String(Math.round(candidate.suggestedAmount))} onChange={(event) => setAllocations((current) => ({ ...current, [candidate.targetId]: event.target.value }))} /><small>{overBalance ? "Supera el saldo" : candidate.signals.amount === "partial" ? "Abono parcial" : "Editable"}</small></label>
+            <label className={`accounting-allocation-input ${overBalance ? "invalid" : ""}`}><span>Monto a asignar</span><input readOnly={document.status === "paid"} aria-invalid={overBalance} inputMode="numeric" type="text" value={allocations[candidate.targetId] || ""} placeholder={String(Math.round(candidate.suggestedAmount))} onChange={(event) => setAllocations((current) => ({ ...current, [candidate.targetId]: event.target.value }))} /><small>{overBalance ? "Supera el saldo" : document.status === "paid" ? "Monto total" : candidate.signals.amount === "partial" ? "Abono parcial" : "Editable"}</small></label>
           </article>;
         })}</div>
         {(visibleCandidates.length || selectedTotal > 0) ? <div className="accounting-reconcile-confirm">

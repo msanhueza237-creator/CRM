@@ -25,6 +25,7 @@
   },
   "include": [
     "src",
+    "supabase/functions/accounting-center/reconciliation-engine.ts",
     "supabase/functions/_shared/prospecting-quality.ts",
     "supabase/functions/_shared/customer-profitability-contract.ts",
     "supabase/functions/_shared/facto-posting-contract.ts",

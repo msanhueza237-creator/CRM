@@ -419,6 +419,40 @@ const searchedDocuments = reconciliationDocumentCandidates({
 assert.deepEqual(searchedDocuments.map((candidate) => candidate.targetId), ["acondiparts", "marba"]);
 assert.equal(searchedDocuments[0].signals.amount, "partial");
 
+const paidInFacto = {
+  ...searchedDocuments[0].candidate, status: "paid", customer_tax_id: "123456785",
+  reported_at: "2026-10-01", reported_source_batch_id: "batch", reported_balance_clp: 0,
+  reported_paid_amount_clp: 500000,
+};
+const incomingTransfer = {
+  ...orderedMovements[0], amount_clp: 500000, transaction_date: "2026-09-01",
+  description: "TEF 12.345.678-5 Cliente", reconciliation_status: "unmatched",
+};
+const searchPaid = (document = {}, transaction = {}, overrides = {}) => reconciliationDocumentCandidates({
+  proposalCandidates: [], receivables: [{ ...paidInFacto, ...document }], payables: [],
+  transaction: { ...incomingTransfer, ...transaction },
+  incoming: true, query: paidInFacto.document_number, remainingAmount: 500000, sort: "relevance", ...overrides,
+});
+const paidMatch = searchPaid();
+assert.equal(paidMatch.length, 1);
+assert.equal(paidMatch[0].suggestedAmount, 500000);
+assert.equal(paidMatch[0].confidence, "possible");
+assert.match(paidMatch[0].evidence.join(" "), /Pagada en Facto/);
+for (const invalid of [
+  { reported_balance_clp: null }, { reported_paid_amount_clp: 0 }, { reported_source_batch_id: null },
+  { paid_amount_clp: 500000, balance_clp: 0 }, { paid_amount_clp: 1 }, { currency: "USD" },
+  { status: "voided" }, { status: "written_off" }, { customer_tax_id: null },
+]) assert.equal(searchPaid(invalid).length, 0);
+for (const invalid of [
+  { reconciliation_status: "matched" }, { reconciliation_status: "ignored" }, { metadata: { classification_locked: true } },
+  { transaction_date: "2026-08-27" }, { amount_clp: 499999 }, { currency: "USD" },
+  { description: "TEF 123456785" }, { description: "TEF 76.919.986-1" },
+]) assert.equal(searchPaid({}, invalid).length, 0);
+for (const invalid of [
+  { query: "" }, { query: "155" }, { query: "acondi" }, { remainingAmount: 1000 }, { transaction: undefined },
+  { incoming: false, payables: [paidInFacto] },
+]) assert.equal(searchPaid({}, {}, invalid).length, 0);
+
 const legacyProposal = normalizeAccountingReconciliationProposal({
   transaction: {
     id: "legacy-transaction",

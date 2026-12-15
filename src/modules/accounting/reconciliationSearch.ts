@@ -4,6 +4,7 @@ import type {
   AccountingReceivable,
   AccountingReconciliationCandidate,
 } from "../../types/accounting";
+import { extractChileanTaxIds, normalizeChileanTaxId } from "../../../supabase/functions/accounting-center/reconciliation-engine.ts";
 
 export type ReconciliationMovementSort = "date-desc" | "date-asc" | "name-asc" | "name-desc" | "amount-desc";
 export type ReconciliationDocumentSort = "relevance" | "date-desc" | "date-asc" | "name-asc";
@@ -121,8 +122,32 @@ function manualCandidate(
   };
 }
 
+// Facto puede informar saldo cero sin que el banco tenga una asignación.
+// Este caso solo se ofrece por folio explícito, nunca como sugerencia automática.
+function matchesReportedReceipt(
+  document: AccountingReceivable,
+  transaction: AccountingBankTransaction | undefined,
+  remaining: number,
+  query: string,
+) {
+  if (!transaction || document.status !== "paid" || document.document_number !== query.trim()
+      || !document.reported_source_batch_id || !document.reported_at
+      || document.reported_balance_clp == null || Number(document.reported_balance_clp) !== 0
+      || Number(document.reported_paid_amount_clp) !== remaining
+      || Number(document.original_amount_clp) !== remaining || Number(document.balance_clp) !== remaining
+      || document.paid_amount_clp == null || Number(document.paid_amount_clp) !== 0
+      || !Number.isSafeInteger(remaining) || remaining <= 0 || Number(transaction.amount_clp) !== remaining
+      || transaction.currency !== "CLP" || document.currency !== "CLP"
+      || !["unmatched", "proposed"].includes(transaction.reconciliation_status)
+      || transaction.metadata?.classification_locked === true
+      || !document.issued_on || !transaction.transaction_date || transaction.transaction_date < document.issued_on) return false;
+  const ids = extractChileanTaxIds(transaction.description);
+  return ids.length === 1 && ids[0] === normalizeChileanTaxId(document.customer_tax_id);
+}
+
 export function reconciliationDocumentCandidates(input: {
   proposalCandidates: AccountingReconciliationCandidate[];
+  transaction?: AccountingBankTransaction;
   receivables: AccountingReceivable[];
   payables: AccountingPayable[];
   incoming: boolean;
@@ -135,8 +160,15 @@ export function reconciliationDocumentCandidates(input: {
     const openStatuses = new Set(["pending", "partial", "overdue", "collections"]);
     const documents = input.incoming ? input.receivables : input.payables;
     for (const document of documents) {
-      if (!openStatuses.has(document.status) || Number(document.balance_clp) <= 0.5 || byId.has(document.id)) continue;
+      if (Number(document.balance_clp) <= 0.5 || byId.has(document.id)) continue;
+      const reportedReceipt = input.incoming && "customer_tax_id" in document
+        && matchesReportedReceipt(document, input.transaction, input.remainingAmount, input.query);
+      if (!openStatuses.has(document.status) && !reportedReceipt) continue;
       const candidate = manualCandidate(input.incoming ? "receivable" : "payable", document, input.remainingAmount);
+      if (reportedReceipt) {
+        candidate.evidence.push("Pagada en Facto · Solo conciliación bancaria", "RUT y monto exactos");
+        candidate.signals.taxId = true;
+      }
       if (documentSearchScore(candidate, input.query) >= 0) byId.set(document.id, candidate);
     }
   }
