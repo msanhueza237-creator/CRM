@@ -23,6 +23,7 @@ export interface ReconciliationDocumentInput<T> {
 export interface ReconciliationSignals {
   taxId: boolean;
   document: boolean;
+  requiresReview: boolean;
   name: number;
   date: boolean;
   amount: "exact" | "partial" | "over" | "different";
@@ -93,10 +94,18 @@ export function isValidChileanTaxId(value: unknown) {
   return verifier === expected;
 }
 
+const taxIdPattern = /\b(?:\d{1,2}(?:\.\d{3}){2}|\d{7,8})-[0-9kK]\b/g;
+
 export function extractChileanTaxIds(value: unknown) {
   const text = String(value ?? "");
-  const matches = text.match(/\b(?:\d{1,2}(?:\.\d{3}){2}|\d{7,8})-[0-9kK]\b/g) || [];
+  const matches = text.match(taxIdPattern) || [];
   return [...new Set(matches.map(normalizeChileanTaxId).filter(isValidChileanTaxId))];
+}
+
+function validDay(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const day = new Date(value);
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value;
 }
 
 function nameTokens(value: unknown) {
@@ -148,16 +157,25 @@ export function rankReconciliationCandidates<T>(
   documents: Array<ReconciliationDocumentInput<T>>,
   availableAmount: number,
 ) {
-  const transactionText = `${transaction.description || ""} ${transaction.reference || ""} ${transaction.operationNumber || ""}`;
-  const normalizedTransaction = normalizeReconciliationText(transactionText);
+  // A bank operation number and the check digit of a RUT are not invoice references.
+  const transactionText = [transaction.description, transaction.reference].filter(Boolean).join(" ");
+  const normalizedTransaction = normalizeReconciliationText(transactionText.replace(taxIdPattern, " "));
   const transactionTaxIds = extractChileanTaxIds(transactionText);
+  const transactionDated = validDay(transaction.transactionDate);
   const amount = Math.max(0, Math.abs(availableAmount));
 
   return documents.map((document): RankedReconciliationCandidate<T> => {
     const taxId = normalizeChileanTaxId(document.counterpartyTaxId);
     const taxIdMatch = Boolean(taxId && transactionTaxIds.includes(taxId));
     const documentNumber = normalizeReconciliationText(document.documentNumber);
-    const documentMatch = Boolean(documentNumber && (` ${normalizedTransaction} `).includes(` ${documentNumber} `));
+    const shortFolio = /^\d{1,3}$/.test(documentNumber);
+    const documentMatch = shortFolio
+      ? taxIdMatch && new RegExp("\\b(?:factura|fact|folio|invoice|fac) (?:n |nro |numero )?" + documentNumber + "\\b").test(normalizedTransaction)
+      : Boolean(documentNumber && (" " + normalizedTransaction + " ").includes(" " + documentNumber + " "));
+    const identityConflict = transactionTaxIds.length > 1 || (transactionTaxIds.length === 1 && !taxIdMatch);
+    const dateMissing = !transactionDated || !validDay(document.issuedOn);
+    const advance = !dateMissing && transaction.transactionDate < document.issuedOn;
+    const requiresReview = identityConflict || dateMissing || advance;
     const similarity = nameSimilarity(transactionText, document.counterpartyName);
     const dates = dateSignal(transaction.transactionDate, document.issuedOn, document.dueOn);
     const amounts = amountSignal(amount, Math.max(0, document.balanceClp));
@@ -169,12 +187,15 @@ export function rankReconciliationCandidates<T>(
       + amounts.score,
     );
     const strongIdentity = taxIdMatch || documentMatch || similarity >= 0.72;
-    const confidence = score >= 0.8 && strongIdentity && amounts.kind === "exact"
+    const confidence = requiresReview ? "possible" : score >= 0.8 && strongIdentity && amounts.kind === "exact"
       ? "exact"
       : score >= 0.55 && strongIdentity
         ? "high"
         : "possible";
     const evidence: string[] = [];
+    if (identityConflict) evidence.push("RUT distinto o ambiguo: revisar el pagador");
+    if (dateMissing) evidence.push("Fecha sin verificar");
+    if (advance) evidence.push("Movimiento anterior a la emisión: verificar anticipo");
     if (taxIdMatch) evidence.push("RUT exacto");
     if (documentMatch) evidence.push("Folio en cartola");
     if (similarity >= 0.35) evidence.push(`Nombre ${Math.round(similarity * 100)}%`);
@@ -195,7 +216,8 @@ export function rankReconciliationCandidates<T>(
         taxId: taxIdMatch,
         document: documentMatch,
         name: similarity,
-        date: dates.matches,
+        date: !dateMissing && !advance && dates.matches,
+        requiresReview,
         amount: amounts.kind,
       },
       groupKey: taxIdMatch ? `rut:${taxId}` : `name:${nameTokens(document.counterpartyName).join("-")}`,
@@ -255,7 +277,7 @@ export function selectUniqueExactReconciliation<T>(
     const amountTolerance = Math.max(0.5, amount * 0.000001);
     const fullBalanceMatch = Math.abs(candidate.document.balanceClp - amount) <= amountTolerance;
     const strongVerifiedIdentity = candidate.signals.taxId || candidate.signals.document;
-    return candidate.confidence === "exact"
+    return !candidate.signals.requiresReview && candidate.confidence === "exact"
       && candidate.signals.amount === "exact"
       && fullBalanceMatch
       && strongVerifiedIdentity;
@@ -317,7 +339,7 @@ export function selectVerifiedExactAllocation<T>(
   }
 
   const verified = ranked.filter((candidate) =>
-    candidate.document.balanceClp > 0.5 && (candidate.signals.taxId || candidate.signals.document)
+    !candidate.signals.requiresReview && candidate.document.balanceClp > 0.5 && (candidate.signals.taxId || candidate.signals.document)
   );
   if (!verified.length) return null;
 

@@ -685,6 +685,48 @@ const nameOnlyPartialRank = rankReconciliationCandidates(
 );
 assert.equal(selectVerifiedExactAllocation(nameOnlyPartialRank, 300_000), null);
 
+// A check digit or operation number must never stand in for a supplier invoice.
+const shortPurchase = {
+  ...reconciliationDocuments[0], targetType: "payable", documentNumber: "4",
+  counterpartyTaxId: "", counterpartyName: "Proveedor extranjero", balanceClp: 12_000_000,
+};
+for (const description of ["TEF 12.345.678-4 tercero", "TEF 12345678-4 tercero", "pago 4", "Factura 4"]) {
+  const candidates = rankReconciliationCandidates(
+    { ...reconciliationTransaction, description, reference: null, operationNumber: "4" },
+    [shortPurchase], 300_000,
+  );
+  assert.ok(!candidates.some(candidate => candidate.signals.document));
+  assert.equal(selectVerifiedExactAllocation(candidates, 300_000), null);
+}
+const shortWithRut = rankReconciliationCandidates(
+  { ...reconciliationTransaction, reference: "Factura N° 4" },
+  [{ ...reconciliationDocuments[0], documentNumber: "4" }], 1_000_000,
+);
+assert.equal(shortWithRut[0].signals.document, true);
+assert.ok(selectVerifiedExactAllocation(shortWithRut, 1_000_000));
+for (const transactionDate of ["2026-06-30", "2026-02-30", ""]) {
+  for (const amount of [300_000, 1_000_000]) {
+    const candidates = rankReconciliationCandidates(
+      { ...reconciliationTransaction, transactionDate, reference: "F-100" }, [reconciliationDocuments[0]], amount,
+    );
+    assert.ok(candidates[0].signals.requiresReview);
+    assert.equal(buildSuggestedAllocationPlan(candidates, amount), null);
+    assert.equal(selectUniqueExactReconciliation(candidates, amount), null);
+    assert.equal(selectVerifiedExactAllocation(candidates, amount), null);
+  }
+}
+const differentPayer = rankReconciliationCandidates(
+  { ...reconciliationTransaction, reference: "F-999" }, [reconciliationDocuments[2]], 1_500_000,
+);
+assert.ok(differentPayer[0].signals.requiresReview);
+assert.equal(selectVerifiedExactAllocation(differentPayer, 1_500_000), null);
+assert.equal(buildSuggestedAllocationPlan(differentPayer, 1_500_000), null);
+const bankNumberOnly = rankReconciliationCandidates(
+  { ...reconciliationTransaction, description: "Transferencia", reference: null, operationNumber: "1577" },
+  [{ ...reconciliationDocuments[0], documentNumber: "1577" }], 300_000,
+);
+assert.equal(selectVerifiedExactAllocation(bankNumberOnly, 300_000), null);
+
 const db = new PGlite();
 const adminId = "00000000-0000-4000-8000-000000000001";
 
