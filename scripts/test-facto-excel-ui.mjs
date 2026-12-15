@@ -19,6 +19,7 @@ const code = ts.transpileModule(pieces.map((node) => node.getText(tree)).join("\
 const label = (value) => value || "Sin fecha";
 let params = new URLSearchParams();
 const context = {
+  ReceivablesReview: () => React.createElement("aside", null, "Control de cobranza"),
   React, ...Object.fromEntries(["Upload", "Search", "FileSpreadsheet", "Download", "AlertTriangle", "ShieldCheck", "X", "ScanSearch", "RefreshCw", "Plus", "FileCheck2", "ArrowRight"].map((name) => [name, icons[name]])), useState: React.useState, useEffect: React.useEffect,
   today: () => "2026-09-09", normalize: (text) => String(text).toLowerCase(),
   useSearchParams: () => [params], reportPeriod, reportedChecks, checkInstrumentDate, checkInvoiceNumbers,
@@ -48,6 +49,7 @@ assert.match(upload, /Archivos complementarios/);
 assert.doesNotMatch(upload, /Preparar previsualización|Actualizar ahora|Documentos financieros/);
 assert.match(upload, /disabled=""[^>]*>.*Previsualizar y validar/s);
 const receivables = renderToStaticMarkup(React.createElement(components.ReceivablesView, props));
+assert.match(receivables, /Control de cobranza/);
 assert.match(receivables, /Actualizar cartera desde Excel Facto/);
 assert.match(receivables, /aria-controls="receivables-excel"/);
 const payables = renderToStaticMarkup(React.createElement(components.PayablesView, props));

@@ -1,4 +1,5 @@
 import type { Balance } from "./balance8";
+import type { ReceivablesControl, ReceiptReview } from "../../supabase/functions/accounting-center/receivables-control";
 import { getSupabaseFunctionUrl, isSupabaseConfigured, supabase } from "./supabase";
 import { FinancialReadError, readFinancialSnapshot } from "./financialRead";
 import type {
@@ -32,6 +33,22 @@ export const getManagementCostReviews = (entityId: string) => accountingRequest<
 export const getManagementCostDraft = (entityId: string, sourceId: string) => accountingRequest<{ draft: ManagementCostInput }>(`management-cost-reviews?entityId=${encodeURIComponent(entityId)}&sourceId=${encodeURIComponent(sourceId)}`);
 export const previewManagementCosts = (entityId: string, rows: ManagementCostInput[]) => accountingRequest<{ preview: ManagementCostPreview }>("management-cost-reviews", { method: "POST", body: { entityId, rows, preview: true } });
 export const confirmManagementCosts = (entityId: string, rows: ManagementCostInput[], reviewKey: string) => accountingRequest<{ saved: number; ids: string[]; journalEntriesCreated: number; inventoryMovementsCreated: number; paymentsCreated: number }>("management-cost-reviews", { method: "POST", body: { entityId, rows, reviewKey, confirmed: true } });
+
+export function getReceivablesControl(entityId: string, signal?: AbortSignal) {
+  return accountingRequest<ReceivablesControl>(`receivables/control?entityId=${encodeURIComponent(entityId)}`, { signal });
+}
+
+export function reviewReceipt(entityId: string, reconciliationId: string) {
+  return accountingRequest<{ preview: ReceiptReview & { debit: string; credit: string } }>("reconciliation/receipt-review", {
+    method: "POST", body: { entityId, reconciliationId, preview: true },
+  });
+}
+
+export function postReceipt(entityId: string, reconciliationId: string, reviewKey: string) {
+  return accountingRequest<{ entryNumber: number; folio: string; amount: number }>("reconciliation/receipt-review", {
+    method: "POST", body: { entityId, reconciliationId, reviewKey, confirmed: true },
+  });
+}
 
 async function accountingRequest<T>(route: string, options: RequestOptions = {}): Promise<T> {
   if (!isSupabaseConfigured || !supabase) throw new Error("Conecta Supabase para usar Finanzas y Contabilidad.");

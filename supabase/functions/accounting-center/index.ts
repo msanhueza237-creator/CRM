@@ -40,6 +40,7 @@ import { canonicalReview, managementDraft, managementSourceSnapshot, latestManag
 import { customerProfitability } from "./customer-profitability.ts";
 import { customerTaxId, hasCustomerTaxId } from "../_shared/invoice-customers.ts";
 import { readStatementClosings, statementClosingBalance, validatedBankBalance } from "./bank-statement-balance.ts";
+import { assertReceiptScope, buildReceivablesControl, receiptReview } from "./receivables-control.ts";
 
 type JsonRecord = Record<string, unknown>;
 type AppRole = "administrador" | "finanzas" | "vendedor" | "visualizador";
@@ -130,6 +131,13 @@ Deno.serve(async (request) => {
       requirePermission(profile, "view");
       return json(await bootstrap(rest, profile, true), 200, request);
     }
+    if (route === "receivables/control" && request.method === "GET") {
+      requirePermission(profile, "view");
+      const entityId = requiredUuid(new URL(request.url).searchParams.get("entityId"));
+      const response = json(await readReceivablesControl(rest, entityId), 200, request);
+      response.headers.set("Cache-Control", "no-store");
+      return response;
+    }
     if (route === "customer-profitability" && request.method === "GET") {
       requirePermission(profile, "profitability");
       return json(await readCustomerProfitability(rest, new URL(request.url)), 200, request);
@@ -211,6 +219,11 @@ Deno.serve(async (request) => {
     if (route === "bank-balances/confirm" && request.method === "POST") {
       requirePermission(profile, "post");
       return json(await confirmBankBalance(rest, profile, await readJson(request)), 200, request);
+    }
+    if (route === "reconciliation/receipt-review" && request.method === "POST") {
+      requirePermission(profile, "post");
+      requirePermission(profile, "reconcile");
+      return json(await reviewConfirmedReceipt(rest, profile, await readJson(request)), 200, request);
     }
     if (route === "reconciliation/propose" && request.method === "POST") {
       requirePermission(profile, "reconcile");
@@ -1980,6 +1993,31 @@ async function getFactoExcelPreview(rest: RestClient, batchId: string) {
   };
 }
 
+async function readReceivablesControl(rest: RestClient, entityId: string) {
+  const to = accountingToday();
+  const from = to.slice(0, 4) + "-01-01";
+  const accounts = await selectRows(rest, `accounting_accounts?select=id,code,accounting_entities!inner(active)&entity_id=eq.${entityId}&accounting_entities.active=eq.true&classification=eq.receivables&active=eq.true&allows_posting=eq.true`);
+  if (accounts.length !== 1) throw new HttpError(409, "No se identificó una cuenta única de Clientes.");
+  const journal = "accounting_journal_entries";
+  const rec = "accounting_reconciliations";
+  const bank = "accounting_bank_transactions";
+  const [batch, integrations, lines, documents, receivables, checks, links, deposits] = await Promise.all([
+    latestAppliedReceivablesBatch(rest, entityId),
+    selectRows(rest, "integration_records?select=payload->collections&provider=eq.facto&resource=eq.financial_snapshots&order=updated_at.desc&limit=1"),
+    selectAllRows(rest, `accounting_journal_lines?select=id,debit_clp,credit_clp,${journal}!inner(entry_date,status,source_document_id,idempotency_key)&account_id=eq.${accounts[0].id}&${journal}.entity_id=eq.${entityId}&${journal}.status=in.(posted,reversed)&${journal}.entry_date=gte.${from}&${journal}.entry_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_source_documents?select=id,external_id,folio,issued_on,document_type,total_clp,counterpart_tax_id,currency,data_quality,references:raw_payload->references&entity_id=eq.${entityId}&source_type=eq.FACTO&document_type=in.(sales_invoice,sales_receipt,sales_credit_note)&status=neq.voided&issued_on=gte.${from}&issued_on=lte.${to}&order=issued_on.desc,id.asc`),
+    selectAllRows(rest, `accounting_receivables?select=id,source_document_id,document_number,issued_on,paid_amount_clp&entity_id=eq.${entityId}&order=id.asc`),
+    selectAllRows(rest, `accounting_checks?select=id,receivable_id,check_number,received_on,due_on,status,bank_evidence_status,metadata&entity_id=eq.${entityId}&order=id.asc`),
+    selectAllRows(rest, `accounting_reconciliation_links?select=id,target_id,allocated_amount_clp,${rec}!inner(id,matched_amount_clp,${bank}!inner(transaction_date))&target_type=eq.receivable&${rec}.status=eq.confirmed&${rec}.entity_id=eq.${entityId}&${rec}.${bank}.entity_id=eq.${entityId}&${rec}.${bank}.transaction_date=gte.${from}&${rec}.${bank}.transaction_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_bank_transactions?select=id,transaction_date,amount_clp,description,currency,reconciliation_status,locked:metadata->classification_locked&entity_id=eq.${entityId}&reconciliation_status=eq.unmatched&amount_clp=gt.0&currency=eq.CLP&transaction_date=gte.${from}&transaction_date=lte.${to}&order=id.asc`),
+  ]);
+  // A snapshot is only comparable when tied to this company's confirmed import.
+  const collections = asObject(integrations[0]?.collections);
+  const snapshot = batch && collections.source_batch_id === batch.id && collections.as_of === asObject(batch.summary).coverage_to
+    && collections.coverage_from === asObject(batch.summary).coverage_from ? collections : {};
+  return buildReceivablesControl({ from, to, account: String(accounts[0].code), lines, documents, receivables, checks, links, deposits, snapshot });
+}
+
 async function latestAppliedReceivablesBatch(rest: RestClient, entityId: string) {
   const batches = await selectAllRows(rest, `accounting_import_batches?select=id,created_at,summary&entity_id=eq.${entityId}&source_type=eq.COLLECTIONS&status=in.(imported,partial)&error_count=eq.0&order=created_at.desc,id.desc`);
   return batches.filter(batch => asObject(batch.summary).confirmed_at && asObject(batch.summary).receivables_complete !== false && numeric(asObject(batch.summary).receivables_documents) > 0)
@@ -3174,7 +3212,21 @@ async function confirmReconciliation(rest: RestClient, profile: Profile, payload
 
   const targetIds = allocations.map((link) => link.targetId);
   const documentTable = expectedTargetType === "receivable" ? "accounting_receivables" : "accounting_payables";
-  const documents = await selectRows(rest, `${documentTable}?select=id,original_amount_clp,paid_amount_clp,balance_clp&id=in.(${targetIds.join(",")})&limit=1000`);
+  const targetFields = "id,original_amount_clp,paid_amount_clp,balance_clp,status" +
+    (expectedTargetType === "receivable" ? ",reported_source_batch_id,source_document_id,reported_balance_clp,reported_paid_amount_clp,currency,customer_tax_id" : "");
+  const documents = await selectRows(rest, `${documentTable}?select=${targetFields}&entity_id=eq.${entityId}&id=in.(${targetIds.join(",")})&limit=1000`);
+  if (expectedTargetType === "receivable" && documents.some(d => d.status === "paid")) {
+    const [document] = documents;
+    const control = await readReceivablesControl(rest, entityId);
+    if (payload.automation === "exact" || allocations.length !== 1 || previouslyAllocated !== 0 || total !== transactionAmount
+      || document.currency !== "CLP" || Number(document.original_amount_clp) !== total || Number(document.paid_amount_clp) !== 0
+      || document.reported_balance_clp == null || Number(document.reported_balance_clp) !== 0 || Number(document.reported_paid_amount_clp) !== total
+      || !document.reported_source_batch_id || !control.compared || String(transaction.transaction_date) > control.compared.cutoff
+      || control.compared?.batchId !== document.reported_source_batch_id
+      || !control.issues.some(i => i.kind === "candidate" && i.id === document.source_document_id && i.amount === total && i.transactionId === transactionId)) {
+      throw new HttpError(409, "El cobro informado requiere un vínculo individual vigente, sin cheques, notas ni ajustes previos.");
+    }
+  }
   const documentMap = new Map(documents.map((document) => [String(document.id), document]));
   for (const allocation of allocations) {
     const document = documentMap.get(allocation.targetId);
@@ -4224,6 +4276,93 @@ async function postBankTransaction(
   });
 }
 
+async function receiptTargets(rest: RestClient, reconciliation: JsonRecord) {
+  const entity = requiredUuid(reconciliation.entity_id);
+  const [links, checks, adjustments] = await Promise.all([
+    selectAllRows(rest, `accounting_reconciliation_links?select=target_type,target_id,allocated_amount_clp&reconciliation_id=eq.${requiredUuid(reconciliation.id)}&order=id.asc`),
+    selectAllRows(rest, `accounting_checks?select=id,receivable_id,metadata&entity_id=eq.${entity}&order=id.asc`),
+    selectRows(rest, `accounting_journal_entries?select=entry_date&entity_id=eq.${entity}&idempotency_key=like.facto-current-state:*&status=in.(posted,reversed)&order=entry_date.desc&limit=1`),
+  ]);
+  if (!links.length || links.some(l => l.target_type !== "receivable")
+    || links.reduce((n,l) => n + Number(l.allocated_amount_clp), 0) !== Number(reconciliation.matched_amount_clp))
+    throw new HttpError(409, "La conciliación no tiene un desglose exclusivo de Clientes.");
+  const ids = links.map(l => requiredUuid(l.target_id));
+  const targets = await selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entity}&id=in.(${ids.join(",")})&order=id.asc`);
+  if (targets.length !== links.length) throw new HttpError(409, "Hay vínculos incompletos o duplicados.");
+  try { assertReceiptScope(targets, checks, String(adjustments[0]?.entry_date || "") || null); }
+  catch (error) { throw new HttpError(409, (error as Error).message); }
+  return targets;
+}
+
+async function reviewConfirmedReceipt(rest: RestClient, profile: Profile, payload: JsonRecord) {
+  const entityId = requiredUuid(payload.entityId);
+  const id = requiredUuid(payload.reconciliationId);
+  const [rec] = await selectRows(rest, `accounting_reconciliations?select=*,accounting_bank_transactions!inner(*)&id=eq.${id}&entity_id=eq.${entityId}&accounting_bank_transactions.entity_id=eq.${entityId}&status=eq.confirmed`);
+  if (!rec) throw new HttpError(409, "No se encontró la conciliación confirmada.");
+  const bank = asObject(rec.accounting_bank_transactions);
+  const transactionId = requiredUuid(bank.id);
+  const targets = await receiptTargets(rest, rec);
+  if (targets.length !== 1) throw new HttpError(409, "Revisar aparte los cobros repartidos.");
+  const target = targets[0];
+  const source = requiredUuid(target.source_document_id);
+  const key = "bank-reconciliation:" + id;
+  const journal = `accounting_journal_entries?select=id,entry_number,entry_date,status,currency,idempotency_key,source_document_id,accounting_journal_lines(account_id,debit_clp,credit_clp)&entity_id=eq.${entityId}`;
+  const [context, control, allocations, transactions, documents, entries, acct, siblings] = await Promise.all([
+    postingContext(rest, entityId),
+    readReceivablesControl(rest, entityId),
+    selectAllRows(rest, `accounting_receivable_allocations?select=*&or=(receivable_id.eq.${target.id},bank_transaction_id.eq.${transactionId})&status=eq.confirmed&order=id.asc`),
+    selectRows(rest, `accounting_reconciliations?select=id&bank_transaction_id=eq.${transactionId}&status=eq.confirmed`),
+    selectRows(rest, `accounting_source_documents?select=id,folio,issued_on,total_clp,counterpart_tax_id&entity_id=eq.${entityId}&id=eq.${source}&source_type=eq.FACTO&data_quality=eq.validated&status=neq.voided&document_type=eq.sales_invoice&currency=eq.CLP`),
+    selectAllRows(rest, `${journal}&or=(source_document_id.eq.${source},idempotency_key.in.("bank-transaction:${transactionId}","${key}"))&order=id.asc`),
+    selectRows(rest, `accounting_accounts?select=id,code,classification&entity_id=eq.${entityId}&active=eq.true&allows_posting=eq.true&classification=in.(suspense_liability,receivables)`),
+    selectAllRows(rest, `accounting_source_documents?select=folio,document_type,refs:raw_payload->references,total_clp,counterpart_tax_id&entity_id=eq.${entityId}&source_type=eq.FACTO&status=neq.voided&document_type=in.(sales_invoice,sales_credit_note)&order=id.asc`),
+  ]);
+  const doc = documents[0];
+  const normalize = (v: unknown) => String(v || "").replace(/[^0-9k]/gi, "").toUpperCase();
+  const sameIdentity = (row: JsonRecord) => normalize(row.counterpart_tax_id) === normalize(target.customer_tax_id);
+  if (!doc || !sameIdentity(doc) || doc.folio !== target.document_number || doc.issued_on !== target.issued_on
+    || String(target.issued_on) < control.from || target.status !== "paid"
+    || Number(doc.total_clp) !== Number(target.original_amount_clp)
+    || siblings.filter(s => s.document_type === "sales_invoice" && sameIdentity(s) && Number(s.total_clp) === Number(doc.total_clp)).length !== 1
+    || siblings.some(s => s.document_type === "sales_credit_note" && Array.isArray(s.refs) && s.refs.some(ref => String(asObject(ref).reference_number) === doc.folio)))
+    throw new HttpError(409, "La factura no es única o presenta notas relacionadas. Revisar por separado.");
+  if (!control.compared || target.reported_source_batch_id !== control.compared.batchId || !control.issues.some(i => i.reconciliationId === id && i.id === source)
+    || allocations.length !== 1 || transactions.length !== 1 || transactions[0].id !== id || acct.length !== 2
+    || entries.some(j => j.idempotency_key === key) || bank.transaction_date !== allocations[0].allocated_on)
+    throw new HttpError(409, "No se verificó un único cobro pendiente con corte Facto completo.");
+  const accounts = { client: postingAccount(context.accounts, "receivables"), suspense: postingAccount(context.accounts, "suspense_liability"),
+    bank: context.bankLedgerById.get(String(bank.bank_account_id)) || "" };
+  const invoice = entries.filter(j => j.source_document_id === source && Array.isArray(j.accounting_journal_lines)
+    && j.accounting_journal_lines.some(l => asObject(l).account_id === accounts.client));
+  const stage = entries.filter(j => j.idempotency_key === "bank-transaction:" + transactionId);
+  if (invoice.length !== 1 || stage.length !== 1) throw new HttpError(409, "Revisar cargos, banco y reversas antes de aplicar.");
+  let preview;
+  try { preview = receiptReview(rec, target, allocations[0], invoice[0], stage[0], Number(rec.matched_amount_clp), accounts, control.compared.cutoff); }
+  catch (error) { throw new HttpError(409, (error as Error).message); }
+  const periodId = periodForDate(context.periods.filter(p => p.status === "open"), preview.date);
+  const debit = acct.find(a => a.id === accounts.suspense)?.code;
+  const credit = acct.find(a => a.id === accounts.client)?.code;
+  if (!debit || !credit) throw new HttpError(409, "Faltan las cuentas de contrapartida.");
+  const reviewKey = JSON.stringify([preview.reviewKey, periodId, debit, credit]);
+  if (payload.preview === true) return { preview: { ...preview, reviewKey, debit, credit } };
+  if (payload.confirmed !== true || payload.reviewKey !== reviewKey)
+    throw new HttpError(409, "El respaldo cambió. Vuelve a revisar el cobro.");
+  const saved = await postAutomatedEntry(rest, profile, {
+    entityId, periodId, date: preview.date, sourceType: "SYSTEM", currency: "CLP", exchangeRate: 1,
+    description: "Aplicación de cobro bancario conciliado / Factura " + preview.folio, reference: id,
+    sourceDocumentId: source, idempotencyKey: key,
+    lines: [postingLine(context.accounts, "suspense_liability", preview.amount, 0, "Liberación de ingreso bancario transitorio"),
+      postingLine(context.accounts, "receivables", 0, preview.amount, "Cobro de factura " + preview.folio)],
+  });
+  const [posted] = await selectRows(rest, `${journal}&id=eq.${saved.id}&status=eq.posted`);
+  const lines = posted?.accounting_journal_lines;
+  if (posted?.entry_date !== preview.date || posted.source_document_id !== source || !Array.isArray(lines) || lines.length !== 2
+    || !lines.some(l => l.account_id === accounts.suspense && Number(l.debit_clp) === preview.amount && Number(l.credit_clp) === 0)
+    || !lines.some(l => l.account_id === accounts.client && Number(l.credit_clp) === preview.amount && Number(l.debit_clp) === 0))
+    throw new HttpError(409, "No se pudo comprobar el asiento. Revisa el mayor antes de repetir.");
+  return { entryNumber: posted.entry_number, amount: preview.amount, folio: preview.folio };
+}
+
 async function postConfirmedReconciliation(
   rest: RestClient,
   profile: Profile,
@@ -4238,9 +4377,16 @@ async function postConfirmedReconciliation(
   const incoming = numeric(transaction.amount_clp) > 0;
   const bankAccount = bankLedgerById.get(String(transaction.bank_account_id || ""));
   if (!bankAccount) throw new Error("La cuenta bancaria no tiene cuenta contable asociada.");
+  if (incoming) {
+    const targets = await receiptTargets(rest, reconciliation);
+    if (targets.some(t => t.reported_source_batch_id && Number(t.reported_paid_amount_clp) > 0
+      && (Number(t.reported_balance_clp) === 0 || Number(t.reported_paid_amount_clp) !== Number(t.paid_amount_clp))))
+      throw new Error("Hay abonos reportados en Facto. Revisar la imputación individual en Por cobrar.");
+  }
   const staged = (await selectRows(rest,
-    `accounting_journal_entries?select=id&entity_id=eq.${reconciliation.entity_id}&idempotency_key=eq.${encodeURIComponent(`bank-transaction:${transaction.id}`)}&status=in.(posted,reversed)&limit=1`,
+    `accounting_journal_entries?select=id,status&entity_id=eq.${reconciliation.entity_id}&idempotency_key=eq.${encodeURIComponent(`bank-transaction:${transaction.id}`)}&limit=1`,
   ))[0];
+  if (staged && staged.status !== "posted") throw new Error("El asiento bancario no está vigente. Revisar antes de aplicar.");
   const counterpart = postingAccount(accounts, incoming ? "receivables" : "payables");
   const lines = staged
     ? incoming

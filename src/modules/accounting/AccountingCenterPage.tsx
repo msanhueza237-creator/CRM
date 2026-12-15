@@ -12,6 +12,7 @@ import { LoansView } from "./LoansView";
 import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
 import { VerifiedFactoCost } from "./VerifiedFactoCost";
 import { FactoPostingReview } from "./FactoPostingReview";
+import { ReceivablesReview, receivablesNote } from "./ReceivablesReview";
 import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
 import { ManagementCostsView, ManagementScenario } from "./ManagementCostsView";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
@@ -60,6 +61,7 @@ import {
   exportAccountingExcel,
   exportAccountingPdf,
   getAccountingLedgerCoverage,
+  getReceivablesControl,
   getAccountingFactoReceivablesSyncRun,
   getAccountingFactoExcelPreview,
   getAccountingReport,
@@ -1064,6 +1066,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
   const [allocations, setAllocations] = useState<Record<string, string>>({});
   const [candidateBusy, setCandidateBusy] = useState(false);
   const [localError, setLocalError] = useState("");
+  const reviewTransaction = params.get("transaction");
   const [movementQuery, setMovementQuery] = useState("");
   const [from, setFrom] = useState(exactUnmatched ? "" : "2026-01-01");
   const [to, setTo] = useState(exactUnmatched ? "" : today());
@@ -1075,7 +1078,8 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
   const [exactResult, setExactResult] = useState<AccountingExactReconciliationRunResult | null>(null);
   const proposalRequest = useRef(0);
   const invalidMovementRange = Boolean(from && to && from > to);
-  const filteredTransactions = invalidMovementRange ? [] : filterAndSortReconciliationTransactions(unmatched, {
+  const filteredTransactions = invalidMovementRange ? [] : filterAndSortReconciliationTransactions(reviewTransaction
+    ? unmatched.filter(row => row.id === reviewTransaction) : unmatched, {
     query: movementQuery,
     from,
     to,
@@ -1138,7 +1142,9 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
       const nextProposal = await proposeAccountingReconciliation(transaction.id);
       if (requestId !== proposalRequest.current) return;
       setProposal(nextProposal);
-      applySuggestedPlan(nextProposal);
+      if (transaction.id === reviewTransaction && params.get("folio")) {
+        setCandidateQuery(params.get("folio") || "");
+      } else applySuggestedPlan(nextProposal);
     } catch (caught) {
       if (requestId !== proposalRequest.current) return;
       setLocalError(caught instanceof Error ? caught.message : "No se pudieron calcular coincidencias.");
@@ -1167,7 +1173,8 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
     const completed = await runAction(
       "reconcile",
       () => confirmAccountingReconciliation({ transactionId: selected.id, links, note }),
-      links.length > 1 ? "Pago distribuido y saldos actualizados." : "Movimiento conciliado y saldo actualizado.",
+      targetType === "receivable" ? "Cobro vinculado. Revisa su asiento en Por cobrar."
+        : links.length > 1 ? "Pago distribuido y saldos actualizados." : "Movimiento conciliado y saldo actualizado.",
     );
     if (completed) {
       setProposal(null);
@@ -1222,6 +1229,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
       {invalidMovementRange ? <div className="accounting-local-error">La fecha inicial no puede ser posterior a la fecha final.</div> : null}
       <div className="accounting-reconcile-auto-action"><button className="primary-button" disabled={Boolean(busy) || invalidMovementRange || !from || !to} type="button" onClick={() => void reconcileExactMatches()}><ScanSearch className={busy === "exact-reconcile" ? "spin" : ""} size={17} />{busy === "exact-reconcile" ? "Detectando…" : "Detección automática"}</button><small>Conciliar coincidencias exactas: exige monto e identidad inequívoca; lo dudoso queda pendiente.</small></div>
       {exactResult ? <div className="accounting-exact-summary"><strong>{exactResult.confirmed} conciliación(es) exacta(s) confirmadas</strong><span>{exactResult.untouched + exactResult.skipped} movimientos quedaron para revisión · {exactResult.reviewed} revisados</span>{exactResult.errors.length ? <small>{exactResult.errors.length} coincidencia(s) cambiaron durante la revisión y no se aplicaron.</small> : null}</div> : null}
+      {reviewTransaction && <Link to="?view=reconcile">Ver todos los movimientos</Link>}
       <small className="accounting-filter-count">Mostrando {filteredTransactions.length} de {unmatched.length} pendientes.</small>
       {filteredTransactions.length ? <div className="accounting-transaction-list">{filteredTransactions.map((row) => { const employee = row.amount_clp < 0 ? identifyPayrollEmployee(row.description) : null; const duplicate = employee ? matchingPostedPayrollDuplicate(row, data.bankTransactions) : null; return <button className={selected?.id === row.id ? "active" : ""} key={row.id} type="button" onClick={() => void propose(row)}><span>{date(row.transaction_date)} {row.reconciliation_status === "partial" ? "· Parcial" : ""}</span><strong>{row.description}</strong><small>{row.reference || row.operation_number || "Sin referencia"}</small>{employee ? <small className={`accounting-payroll-hint ${duplicate ? "duplicate" : ""}`}>{duplicate ? "Posible duplicado ya contabilizado" : `Posible sueldo · ${employee.name}`}</small> : null}<b className={row.amount_clp >= 0 ? "positive" : "negative"}>{clp(row.amount_clp)}</b></button>; })}</div> : <Empty icon={unmatched.length ? Search : CheckCircle2} text={unmatched.length ? "No hay movimientos que coincidan con los filtros." : "Todos los movimientos visibles están conciliados."} />}
     </section>
@@ -1305,6 +1313,7 @@ function ReceivablesView({ data, busy, runAction }: ActionViewProps) {
   return <div className="accounting-view-stack">
     <div className="accounting-source-actions"><button className="primary-button" type="button" aria-expanded={showExcel} aria-controls="receivables-excel" onClick={() => setShowExcel(!showExcel)}><Upload size={17} /> {showExcel ? "Cerrar carga de Excel" : "Actualizar cartera desde Excel Facto"}</button></div>
     <div id="receivables-excel" hidden={!showExcel}>{showExcel ? <FactoView data={data} busy={busy} runAction={runAction} excelOnly /> : null}</div>
+    <ReceivablesReview data={data} busy={busy} runAction={runAction} />
     <section className="panel">
     <div className="accounting-panel-heading">
       <div><p>Cobranza Facto</p><h2>Cuentas por cobrar</h2><span>La cartera operacional de Facto y la conciliación bancaria se mantienen separadas y trazables.</span></div>
@@ -1474,6 +1483,11 @@ function ReportsView({ data }: { data: AccountingBootstrap }) {
       if (kind === "balance8") setGenerated({ key, report });
       const balance = kind === "balance8" ? prepareBalance(report, data, from, to) : undefined;
       if (balance) {
+        if (balance.rows.some(row => row.classification === "receivables")) {
+          const control = from === today().slice(0, 4) + "-01-01" && to === today()
+            ? await getReceivablesControl(data.entity.id).catch(() => null) : null;
+          balance.notes.push(receivablesNote(balance, from, to, control));
+        }
         try {
           const months=await readVat(data.entity.id,from,to);
           balance.tax=vatAnnex(months,from,to,data.bankTransactions);
@@ -1563,7 +1577,7 @@ function Empty({ icon: Icon, text, spinning = false }: { icon: typeof Landmark; 
 function SearchField({ value, onChange, placeholder }: { value: string; onChange: (value: string) => void; placeholder: string }) { return <label className="accounting-search"><Search size={16} /><input value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} /></label>; }
 
 type ActionRunner = (key: string, action: () => Promise<unknown>, success: string) => Promise<boolean>;
-type ActionViewProps = { data: AccountingBootstrap; busy: string; runAction: ActionRunner };
+export type ActionViewProps = { data: AccountingBootstrap; busy: string; runAction: ActionRunner };
 function number(value: unknown) { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0; }
 function clp(value: unknown) { return new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 }).format(number(value)); }
 function money(value: unknown) { return new Intl.NumberFormat("es-CL", { maximumFractionDigits: 2 }).format(number(value)); }
