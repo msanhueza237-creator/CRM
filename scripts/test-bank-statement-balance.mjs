@@ -61,6 +61,74 @@ test('Money input accepts Chilean cents and does not silently change invalid val
 
 const source=await readFile('supabase/functions/accounting-center/index.ts','utf8');
 const tree=ts.createSourceFile('index.ts',source,ts.ScriptTarget.Latest,true);
+function handler(names,deps) {
+  const functions=names.map(name=>tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name).getText(tree));
+  const compiled=ts.transpileModule(functions.join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  return new Function(...Object.keys(deps),compiled+';return '+names[0])(...Object.values(deps));
+}
+
+const money=x=>Number(x||0);
+async function runBalance({shared=false,missing=false,previous=false,partial=false,ambiguous=false}={}) {
+  const movements=[row(12,'2026-12-10',30,125),row(13,'2026-12-10',-5,95),row(14,'2026-12-09',10,100)];
+  const imported=movements.map(r=>({row_number:r.row_number,normalized_data:{...r,currency:'CLP'},status:'imported'}));
+  const transactions=imported.map(r=>({...r.normalized_data,id:'tx'+r.row_number,bank_account_id:'bank',import_batch_id:'batch',exchange_rate:1,metadata:{source_row:r.row_number}}));
+  if (missing) {imported[0].status='duplicate';transactions.shift();}
+  if (ambiguous) imported[0].normalized_data.balance=123;
+  const batch={id:'batch',summary:{bank_account_id:'bank'},row_count:3};
+  const writes=[];
+  const ledger=new Map([['bank','account']]);
+  if (shared) ledger.set('peer','account');
+  const post=handler(['postBankBalanceAdjustments'],{
+    asObject:x=>x||{},numeric:money,readStatementClosings,periodForDate:()=> 'month',
+    selectAllRows:async(_,query)=>{
+      if (query.startsWith('accounting_import_batches?')) return [batch];
+      if (query.startsWith('accounting_import_rows?')) return partial?imported.slice(1):imported;
+      assert.match(query,/^accounting_journal_lines/);
+      return [{debit_clp:110,credit_clp:0}];
+    },
+    selectRows:async(_,query)=>{
+      assert.match(query,/entry_date=eq.2026-12-10&idempotency_key=like.bank-statement-balance:v2:bank:\*/);
+      return previous?[{id:'other-control'}]:[];
+    },
+    postingLine:(_,accountId,debit,credit)=>({accountId,debit,credit}),
+    postAutomatedEntry:async(_,profile,input)=>writes.push(input),
+  });
+  await post({}, {},'entity',transactions,[],ledger,new Map());
+  return writes;
+}
+
+test('Posting uses the verified descending statement close, not the last ingested row',async()=>{
+  const writes=await runBalance();
+  assert.equal(writes.length,1);
+  assert.equal(writes[0].idempotencyKey,'bank-statement-balance:v2:bank:tx12');
+  assert.equal(writes[0].lines[0].metadata.statement_balance_clp,125);
+  assert.equal(writes[0].lines[0].debit,15);
+});
+test('No automatic adjustment from a shared ledger, partial or uncertain evidence, or a prior control',async()=>{
+  for(const flag of ['shared','missing','partial','previous','ambiguous']) {
+    assert.deepEqual(await runBalance({[flag]:true}),[],flag);
+  }
+});
+test('An exact overlap in another account blocks the batch without merging; ordinary reimports stay idempotent',async()=>{
+  const incoming={transaction_date:'2026-09-01',operation_number:'567',amount:-100,balance:560,currency:'CLP',description:'TEF',row_number:12,fingerprint:'a'};
+  let peer={...incoming,id:'row',fingerprint:'b'}, same=[];
+  const check=handler(['existingBankDuplicateRows','bankSemanticKey','bankOperationKey','meaningfulBankReference'],{
+    asObject:x=>x,requiredUuid:x=>x,numeric:money,normalizeText:x=>x,normalizeDocumentNumber:x=>String(x||''),
+    HttpError:class extends Error { constructor(status,message){super(message);this.status=status;} },
+    selectAllRows:async(_,q)=>{
+      if(q.startsWith('accounting_bank_accounts?')){assert.match(q,/ledger_account_id=eq.ledger/);return [{id:'peer'}];}
+      assert.match(q,/reconciliation_status=neq.ignored/);
+      return q.includes('bank_account_id=in.(peer)')?[peer]:same;
+    }
+  });
+  const run=()=>check({},'entity',{id:'bank',institution:'Scotiabank',ledger_account_id:'ledger',currency:'CLP'},[incoming],true);
+  await assert.rejects(run,e=>e.status===409);
+  for(const changed of [{balance:null},{balance:570},{operation_number:'0'},{amount:100},{currency:'USD'},{description:'OTHER'}]){
+    peer={...incoming,...changed};assert.equal((await run()).size,0);
+  }
+  same=[{...incoming,id:'same'}];peer={...incoming};
+  assert.deepEqual([...(await run())],[12]);
+});
 const code=ts.transpileModule(tree.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='confirmBankBalance').getText(tree),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
 test('Actual confirmation handler sends USD amount and conversion without creating journals or payments',async()=>{
   const writes=[];

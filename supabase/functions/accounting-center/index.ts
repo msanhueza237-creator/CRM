@@ -59,7 +59,7 @@ Deno.serve(async (request) => {
   try {
     const rest = getRestClient();
     const route = routeFrom(request.url);
-    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_import_v1", requestId }, 200, request);
+    if (route === "health") return json({ ok: true, service: "accounting-center", factoImportVersion: "reported_balances_v2", mercadoPagoReportsVersion: "release_import_v1", bankStatementVersion: "verified_closing_v1", requestId }, 200, request);
 
     if (route === "internal/agent-report" && request.method === "POST") {
       return json(await accountingAgentReport(request, rest), 200, request);
@@ -1895,6 +1895,28 @@ async function existingBankDuplicateRows(rest: RestClient, entityId: string, ban
       used.add(String(matches[index].id));
     }
   }
+  // Never merge different accounts. Hold new exact matches on a shared ledger
+  // for review, both at preview and just before inserting the transactions.
+  if (exactAccountOnly && bankAccount.ledger_account_id) {
+    const identity = (row: JsonRecord) => {
+      const operation = meaningfulBankReference(row.operation_number);
+      if (!operation || row.balance == null || row.balance === "" || !Number.isFinite(Number(row.balance))) return "";
+      return `${bankSemanticKey(row)}|${operation}|${Number(row.balance).toFixed(4)}`;
+    };
+    const incoming = new Set(validRows.filter(row => !duplicateRows.has(numeric(row.row_number))).map(identity).filter(Boolean));
+    if (!incoming.size) return duplicateRows;
+    const peers = await selectAllRows(rest,
+      `accounting_bank_accounts?select=id&entity_id=eq.${entityId}&id=neq.${bankAccount.id}&ledger_account_id=eq.${bankAccount.ledger_account_id}&institution=eq.${encodeURIComponent(String(bankAccount.institution))}&currency=eq.${bankAccount.currency}`,
+    );
+    if (peers.length) {
+      const otherRows = await selectAllRows(rest,
+        `accounting_bank_transactions?select=transaction_date,description,operation_number,amount,currency,balance&entity_id=eq.${entityId}&bank_account_id=in.(${peers.map(row => row.id).join(",")})&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=neq.ignored&order=id.asc`,
+      );
+      if (otherRows.some(row => incoming.has(identity(row)))) {
+        throw new HttpError(409, "Hay movimientos con la misma fecha, operación, descripción, monto y saldo en otra cuenta del mismo mayor. Revisa las cuentas antes de importar la cartola.");
+      }
+    }
+  }
   return duplicateRows;
 }
 
@@ -2672,7 +2694,7 @@ async function consolidateFactoCheckRows(
       amount_clp: amountClp,
       received_on: receivedOn,
       due_on: collectedOn,
-      status: check?.bank_evidence_status === "matched" ? "collected" : protectedState ? check.status : factoCollected || check?.status === "deposited" ? "deposited" : "portfolio",
+      status: check?.bank_evidence_status === "matched" ? "collected" : check && protectedState ? check.status : factoCollected || check?.status === "deposited" ? "deposited" : "portfolio",
       import_batch_id: batchId,
       source_row_id: firstRow.id,
       source_business_key: sourceBusinessKey,
@@ -4244,23 +4266,35 @@ async function postBankBalanceAdjustments(
   bankLedgerById: Map<string, string>,
   accounts: Map<string, string>,
 ) {
-  const latestByBank = new Map<string, JsonRecord>();
-  for (const transaction of transactions) {
-    if (transaction.balance === null || transaction.balance === undefined || transaction.balance === "") continue;
-    const bankId = String(transaction.bank_account_id || "");
-    if (!bankId) continue;
-    const current = latestByBank.get(bankId);
-    const key = bankTransactionSequence(transaction);
-    const currentKey = current ? bankTransactionSequence(current) : "";
-    if (!current || key >= currentKey) latestByBank.set(bankId, transaction);
-  }
+  if (!transactions.length) return 0;
+  // A closing row can be a duplicate, or the first line of a descending export.
+  // Use the same complete, confirmed statement as the balances panel.
+  const batches = await selectAllRows(rest,
+    `accounting_import_batches?select=id,row_count,created_at,summary&entity_id=eq.${entityId}&source_type=in.(BANCO_ESTADO,SCOTIABANK,MERCADO_PAGO)&status=eq.imported&error_count=eq.0&order=created_at.desc,id.desc`,
+  );
+  const bankIds = new Set(transactions.map(row => row.bank_account_id));
+  const relevant = batches.filter(batch => bankIds.has(asObject(batch.summary).bank_account_id));
+  const { closingRows } = await readStatementClosings(query => selectAllRows(rest, query), relevant, transactions);
   let posted = 0;
-  for (const [bankId, transaction] of latestByBank) {
+  for (const closing of closingRows) {
+    const bankId = String(closing.bank_account_id);
     const bankAccount = bankLedgerById.get(bankId);
-    if (!bankAccount) continue;
+    // A per-account balance cannot be compared with a shared general ledger.
+    if (!bankAccount || [...bankLedgerById.values()].filter(id => id === bankAccount).length !== 1) continue;
+    const bankRows = transactions.filter(row => row.bank_account_id === bankId);
+    const date = String(closing.transaction_date);
+    if (!bankRows.length || bankRows.some(row => String(row.transaction_date) > date ||
+      (row.transaction_date === date && row.import_batch_id !== closing.import_batch_id))) continue;
+    const matches = bankRows.filter(row => row.import_batch_id === closing.import_batch_id &&
+      row.transaction_date === date && row.currency === closing.currency &&
+      Number(asObject(row.metadata).source_row) === Number(closing.row_number) &&
+      row.balance != null && row.balance !== "" && Number(row.balance) === Number(closing.balance) &&
+      Number(row.amount) === Number(closing.amount) && Number(row.exchange_rate) === Number(closing.exchange_rate));
+    if (matches.length !== 1) continue;
+    const transaction = matches[0];
     const idempotencyKey = `bank-statement-balance:v2:${bankId}:${transaction.id}`;
     const existing = await selectRows(rest,
-      `accounting_journal_entries?select=id&entity_id=eq.${entityId}&idempotency_key=eq.${encodeURIComponent(idempotencyKey)}&limit=1`,
+      `accounting_journal_entries?select=id&entity_id=eq.${entityId}&entry_date=eq.${date}&idempotency_key=like.bank-statement-balance:v2:${bankId}:*&limit=1`,
     );
     if (existing[0]) continue;
     const statementDate = String(transaction.transaction_date || "");
@@ -4300,12 +4334,6 @@ async function postBankBalanceAdjustments(
     posted += 1;
   }
   return posted;
-}
-
-function bankTransactionSequence(transaction: JsonRecord) {
-  const metadata = asObject(transaction.metadata);
-  const sourceRow = String(Math.max(Math.trunc(numeric(metadata.source_row)), 0)).padStart(10, "0");
-  return `${String(transaction.transaction_date || "")}|${String(transaction.created_at || "")}|${sourceRow}|${String(transaction.id || "")}`;
 }
 
 async function postAutomatedEntry(rest: RestClient, profile: Profile, input: {
