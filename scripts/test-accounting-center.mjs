@@ -1411,4 +1411,7 @@ await assert.rejects(
   /no tiene cobertura completa/i,
 );
 
+const { testCheckReview } = await import("./test-check-review.mjs");
+await testCheckReview(db, entityId, adminId, bancoEstado.rows[0].id);
+
 console.log("Centro contable: migración, doble partida, inmutabilidad, reversa, balances y cierre verificados.");

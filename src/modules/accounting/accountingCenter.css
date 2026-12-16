@@ -1217,6 +1217,31 @@
   font-weight: 800;
 }
 
+.check-posting, .check-posting-preview {
+  display: grid;
+  gap: 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.check-posting .ghost-button { justify-self: start; font-size: 13px; }
+dialog.check-review {
+  color: var(--accounting-ink);
+  border: 0;
+  width: min(530px, calc(100% - 24px));
+  margin: auto;
+  overflow-wrap: anywhere;
+}
+.check-review::backdrop { background: rgb(0 35 44 / 50%); }
+.check-review .accounting-modal-heading { flex-direction: row; align-items: flex-start; }
+.check-review .accounting-form-grid label { min-width: 0; }
+.check-review .accounting-modal-actions { flex-wrap: wrap; }
+.check-posting-preview {
+  margin-top: 16px;
+  padding: 12px;
+  background: var(--accounting-soft);
+  border-left: 3px solid var(--accounting-teal);
+}
+
 .accounting-modal-backdrop {
   position: fixed;
   inset: 0;

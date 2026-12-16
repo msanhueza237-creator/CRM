@@ -38,6 +38,20 @@ export function getReceivablesControl(entityId: string, signal?: AbortSignal) {
   return accountingRequest<ReceivablesControl>(`receivables/control?entityId=${encodeURIComponent(entityId)}`, { signal });
 }
 
+export type CheckPostingInput = {
+  entityId: string; checkId: string; batchId: string; evidence: string;
+} & ({ kind: "receipt"; receivedOn: string } | { kind: "deposit"; transactionId: string });
+
+export type CheckPostingReview = {
+  kind: "receipt" | "deposit"; number: string; folio: string; date: string; amount: number;
+  before: number | null; after: number | null; createAuxiliary: boolean;
+  debit: string; credit: string; applied: boolean; reviewKey?: string; entryNumber?: number;
+};
+
+export function reviewCheck(input: CheckPostingInput, action: { preview: true } | { confirmed: true; reviewKey: string }) {
+  return accountingRequest<CheckPostingReview>("checks/review", { method: "POST", body: { ...input, ...action } });
+}
+
 export type ReviewedReceipts = {
   reviewKey: string;
   applied: boolean;

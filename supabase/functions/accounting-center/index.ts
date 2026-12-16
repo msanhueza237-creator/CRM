@@ -220,6 +220,16 @@ Deno.serve(async (request) => {
       requirePermission(profile, "post");
       return json(await confirmBankBalance(rest, profile, await readJson(request)), 200, request);
     }
+    if (route === "checks/review" && request.method === "POST") {
+      requirePermission(profile, "post");
+      requirePermission(profile, "reconcile");
+      if (profile.role !== "administrador" || !profile.active || !profile.id)
+        throw new HttpError(403, "Solo administración puede contabilizar cheques.");
+      const result = await reviewFactoCheck(rest, profile, await readJson(request));
+      const response = json(result, 200, request);
+      response.headers.set("Cache-Control", "no-store");
+      return response;
+    }
     if (route === "reconciliation/reviewed-batch" && request.method === "POST") {
       requirePermission(profile, "post");
       requirePermission(profile, "reconcile");
@@ -383,7 +393,7 @@ async function bootstrap(rest: RestClient, profile: Profile, summaryOnly = false
     detail(`accounting_journal_entries?select=*&entity_id=eq.${entityId}&order=entry_date.desc,entry_number.desc&limit=250`),
     selectAllRows(rest, `accounting_receivables?select=*&entity_id=eq.${entityId}&order=id.asc`),
     summaryOnly ? Promise.resolve([]) : selectAllRows(rest, `accounting_payables?select=*&entity_id=eq.${entityId}&order=due_on.asc.nullslast,id.asc`),
-    selectAllRows(rest, `accounting_checks?select=*&entity_id=eq.${entityId}&order=due_on.asc.nullslast,id.asc`),
+    selectAllRows(rest, `accounting_checks?select=*${summaryOnly ? "" : ",receipts:accounting_receivable_allocations(amount_clp,status,allocated_on,entry:accounting_journal_entries(entry_number,status))"}&entity_id=eq.${entityId}&order=due_on.asc.nullslast,id.asc`),
     detail(`accounting_payment_events?select=*&entity_id=eq.${entityId}&order=event_date.desc,event_time.desc.nullslast&limit=2000`),
     detail(`accounting_control_findings?select=*&entity_id=eq.${entityId}&status=eq.open&order=severity.asc,detected_at.desc&limit=250`),
     detail(`accounting_import_batches?select=*&entity_id=eq.${entityId}&order=created_at.desc&limit=100`),
@@ -2739,7 +2749,7 @@ async function consolidateFactoCheckRows(
     if (!key) continue;
     grouped.set(key, [...(grouped.get(key) || []), row]);
   }
-  const existingChecks = await selectAllRows(rest, `accounting_checks?select=*&entity_id=eq.${entityId}`);
+  const existingChecks = await selectAllRows(rest, `accounting_checks?select=*,receipts:accounting_receivable_allocations(id)&entity_id=eq.${entityId}`);
   // Validate the whole workbook before changing a cheque, including retry/stale-report conflicts.
   const matchedChecks = new Map<string, JsonRecord | undefined>();
   const usedCheckIds = new Set<string>();
@@ -2751,6 +2761,22 @@ async function consolidateFactoCheckRows(
     reportedIdentities.add(identity);
     const check = findExistingFactoCheck(existingChecks, data);
     const amount = rows.reduce((sum, row) => sum + numeric(asObject(row.normalized_data).amount_clp), 0);
+    if (check && Array.isArray(check.receipts) && check.receipts.length) {
+      const allocations = asObject(check.metadata).allocations;
+      const previous = Array.isArray(allocations) ? allocations.map(asObject) : [];
+      const changed = previous.length !== rows.length || rows.some((row) => {
+        const item = asObject(row.normalized_data);
+        const source = findFactoSourceDocument(sourceDocuments, { direction: "sale", document_type: "sales_invoice",
+          document_number: item.source_document_number, counterpart_tax_id: item.customer_tax_id });
+        const prior = previous.findIndex(a => source?.id && a.source_document_id === source.id &&
+          String(a.source_document_number) === String(item.source_document_number) && numeric(a.amount_clp) === numeric(item.amount_clp));
+        if (prior < 0) return true;
+        previous.splice(prior, 1);
+        return false;
+      });
+      if (changed || amount !== numeric(check.amount_clp))
+        throw new HttpError(409, `El cheque ${check.check_number} ya tiene una aplicación contable. Revisa el importe y las facturas antes de actualizarlo.`);
+    }
     if (check && usedCheckIds.has(String(check.id))) throw new HttpError(409, `El cheque ${data.check_number} aparece con identidades o fechas contradictorias.`);
     if (new Set(rows.map((row) => normalizeText(asObject(row.normalized_data).source_status))).size > 1) throw new HttpError(409, `El cheque ${data.check_number} tiene estados contradictorios en el archivo.`);
     if (check && (check.bank_evidence_status === "matched" || ["collected", "voided", "protested"].includes(String(check.status))) && Math.abs(numeric(check.amount_clp) - amount) > 0.5) {
@@ -2838,7 +2864,8 @@ async function consolidateFactoCheckRows(
       updated_at: new Date().toISOString(),
     };
     if (check) {
-      await patchRows(rest, "accounting_checks", `id=eq.${check.id}`, checkPayload);
+      const saved = await patchRows(rest, "accounting_checks", `id=eq.${check.id}&updated_at=eq.${encodeURIComponent(String(check.updated_at))}`, checkPayload);
+      if (saved.length !== 1) throw new HttpError(409, "El cheque cambió durante la importación. Revisa el informe antes de continuar.");
       check = { ...check, ...checkPayload };
     } else {
       check = (await insertRows(rest, "accounting_checks", [checkPayload]))[0];
@@ -3275,6 +3302,14 @@ async function confirmReconciliation(rest: RestClient, profile: Profile, payload
   const targetFields = "id,original_amount_clp,paid_amount_clp,balance_clp,status" +
     (expectedTargetType === "receivable" ? ",reported_source_batch_id,source_document_id,reported_balance_clp,reported_paid_amount_clp,currency,customer_tax_id" : "");
   const documents = await selectRows(rest, `${documentTable}?select=${targetFields}&entity_id=eq.${entityId}&id=in.(${targetIds.join(",")})&limit=1000`);
+  if (expectedTargetType === "receivable" && /dep[oó]sito.*(document|cheque)/i.test(String(transaction.description))) {
+    const checks = await selectAllRows(rest, `accounting_checks?select=receivable_id,metadata&entity_id=eq.${entityId}&settlement_bank_account_id=eq.${transaction.bank_account_id}&amount_clp=eq.${transactionAmount}&status=in.(portfolio,deposited)&bank_evidence_status=eq.pending&import_batch_id=not.is.null&order=id.asc`);
+    if (checks.some(check => {
+      const parts = asObject(check.metadata).allocations;
+      return documents.some(doc => doc.id === check.receivable_id || (Array.isArray(parts) &&
+        parts.some(part => asObject(part).source_document_id === doc.source_document_id)));
+    })) throw new HttpError(409, "La factura tiene un cheque por este monto. Revisa el depósito desde Cheques para evitar un segundo abono.");
+  }
   if (expectedTargetType === "receivable" && documents.some(d => d.status === "paid")) {
     const [document] = documents;
     const control = await readReceivablesControl(rest, entityId);
@@ -4686,6 +4721,37 @@ function checkSettlementLines(
   return lines;
 }
 
+async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: JsonRecord) {
+  const entity = requiredUuid(payload.entityId);
+  const preview = payload.preview === true && payload.confirmed === undefined && payload.reviewKey === undefined;
+  const confirm = payload.confirmed === true && payload.preview === undefined &&
+    typeof payload.reviewKey === "string" && /^[a-f0-9]{64}$/.test(payload.reviewKey);
+  const receipt = payload.kind === "receipt";
+  if ((!preview && !confirm) || (!receipt && payload.kind !== "deposit") ||
+      (receipt ? payload.transactionId !== undefined : payload.receivedOn !== undefined) ||
+      typeof payload.evidence !== "string" || payload.evidence.trim().length < 8 || payload.evidence.length > 240)
+    throw new HttpError(400, "Revisa el cheque y la referencia del comprobante.");
+  const check = requiredUuid(payload.checkId);
+  const batch = requiredUuid(payload.batchId);
+  const received = receipt ? requiredDate(payload.receivedOn) : null;
+  const deposit = receipt ? null : requiredUuid(payload.transactionId);
+  const compared = receipt ? (await readReceivablesControl(rest, entity)).compared : null;
+  if (receipt && !compared?.batchId) throw new HttpError(409, "Falta un corte completo y verificado de cuentas por cobrar.");
+  let result: JsonRecord;
+  try {
+    result = asObject(await rpc(rest, "accounting_review_facto_check", {
+      p_entity: entity, p_actor: profile.id, p_batch: batch, p_check: check, p_sales: compared?.batchId ?? null,
+      p_received: received, p_deposit: deposit, p_evidence: payload.evidence.trim(), p_key: preview ? null : payload.reviewKey,
+    }));
+  } catch {
+    throw new HttpError(409, "No se pudo verificar la operación. Actualiza Cheques y revisa el mayor antes de repetir.");
+  }
+  if (result.blocked) throw new HttpError(409, String(result.blocked));
+  if (result.applied !== confirm || (preview && !result.reviewKey) || (confirm && !result.entryNumber))
+    throw new HttpError(409, "Resultado no confirmado. Actualiza el mayor antes de continuar.");
+  return result;
+}
+
 async function settleFactoChecks(rest: RestClient, profile: Profile, payload: JsonRecord) {
   const entityId = requiredUuid(payload.entityId);
   const [batches, sourceDocuments, receivables, periods, accountRows, bankAccounts] = await Promise.all([
@@ -4697,6 +4763,9 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
     selectAllRows(rest, `accounting_bank_accounts?select=id,institution,ledger_account_id&entity_id=eq.${entityId}&active=eq.true`),
   ]);
   if (!batches.length) throw new HttpError(409, "No hay una planilla de cheques Facto respaldada.");
+  // The import's Fecha is the instrument date, not evidence of receipt.
+  if (batches.some(batch => batch.import_profile === "facto_checks_banco_estado"))
+    throw new HttpError(409, "Los cheques Facto requieren revisión individual desde Cheques. No se procesaron lotes históricos.");
   const openingReceivables = new Map<string, JsonRecord>();
   for (const batch of batches) {
     const rows = await selectAllRows(rest, `accounting_import_rows?select=*&batch_id=eq.${batch.id}&order=row_number.asc`);

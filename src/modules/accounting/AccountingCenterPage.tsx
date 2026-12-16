@@ -16,7 +16,8 @@ import { ReceivablesReview, receivablesNote } from "./ReceivablesReview";
 import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
 import { ManagementCostsView, ManagementScenario } from "./ManagementCostsView";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
-import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from "./checkPortfolio";
+import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers, checkDepositCandidates } from "./checkPortfolio";
+import { CheckPosting } from "./CheckPosting";
 import {
   AlertTriangle,
   ArrowRight,
@@ -1119,6 +1120,12 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
     ? `Posible duplicado: ya existe una transferencia igual del ${date(postedPayrollDuplicate.transaction_date)} contabilizada como sueldo.`
     : null) : null;
   const canPostPayroll = data.profile.permissions.includes("post");
+  const depositChecks = selected && Number(selected.amount_clp) > 0 && data.checkPortfolio?.verified
+    ? reportedChecks(data).filter(check => ["portfolio", "deposited"].includes(check.status) &&
+        check.bank_evidence_status === "pending" && checkDepositCandidates([selected], check, "", today()).length)
+    : [];
+  const checkConflict = depositChecks.some(check => data.receivables.some(row =>
+    parseLocalizedNumber(allocations[row.id] || "") > 0 && checkInvoiceNumbers(check).split(", ").includes(row.document_number)));
 
   function applySuggestedPlan(nextProposal: AccountingReconciliationProposal) {
     const next: Record<string, string> = {};
@@ -1169,7 +1176,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
       const amount = parseLocalizedNumber(value);
       return amount > 0 && candidateDocuments.has(targetId) ? [{ targetType, targetId, amount }] : [];
     });
-    if (!links.length || invalidTotal || allocationErrors) return;
+    if (!links.length || invalidTotal || allocationErrors || checkConflict) return;
     const completed = await runAction(
       "reconcile",
       () => confirmAccountingReconciliation({ transactionId: selected.id, links, note }),
@@ -1239,6 +1246,13 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
       {localError ? <div className="accounting-local-error">{localError}</div> : null}
       {candidateBusy ? <Empty icon={LoaderCircle} text="Comparando RUT, nombre, fecha, folio y monto…" spinning /> : null}
       {!candidateBusy && !selected ? <Empty icon={Search} text="Selecciona un movimiento bancario para buscar coincidencias." /> : null}
+      {depositChecks.length > 0 && <div className="check-posting-preview">
+        <strong>Posible depósito de cheque · pendiente de comprobante</strong>
+        {depositChecks.map(check => <Link key={check.id} to={`/finanzas-contabilidad?view=checks&status=${check.status}&cheque=${encodeURIComponent(check.check_number)}`}>
+          Revisar cheque {check.check_number} · Factura {checkInvoiceNumbers(check)} · {check.customer_name}
+        </Link>)}
+        {checkConflict && <span role="alert">No corresponde abonar dos veces la misma factura.</span>}
+      </div>}
       {!candidateBusy && proposal ? <>
         <div className="accounting-allocation-summary">
           <div><span>Movimiento</span><strong>{clp(Math.abs(number(selected?.amount_clp)))}</strong></div>
@@ -1281,7 +1295,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
         {(visibleCandidates.length || selectedTotal > 0) ? <div className="accounting-reconcile-confirm">
           <label><span>Nota de conciliación</span><input maxLength={500} placeholder="Opcional" type="text" value={note} onChange={(event) => setNote(event.target.value)} /></label>
           {(invalidTotal || allocationErrors) ? <div className="accounting-local-error">Revisa los montos: no pueden superar el saldo del movimiento ni el saldo de cada documento.</div> : null}
-          <button className="primary-button" disabled={busy === "reconcile" || selectedTotal <= 0 || invalidTotal || allocationErrors} type="button" onClick={() => void confirm()}>{busy === "reconcile" ? "Confirmando…" : `Confirmar ${Object.values(allocations).filter((value) => parseLocalizedNumber(value) > 0).length} asignación(es)`}</button>
+          <button className="primary-button" disabled={busy === "reconcile" || selectedTotal <= 0 || invalidTotal || allocationErrors || checkConflict} type="button" onClick={() => void confirm()}>{busy === "reconcile" ? "Confirmando…" : `Confirmar ${Object.values(allocations).filter((value) => parseLocalizedNumber(value) > 0).length} asignación(es)`}</button>
         </div> : null}
       </> : null}
     </section>
@@ -1383,7 +1397,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
   const [params] = useSearchParams();
   const [showExcel, setShowExcel] = useState(false);
   const [showForm, setShowForm] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(params.get("cheque") || "");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
   const [status, setStatus] = useState(params.get("status") || "portfolio");
@@ -1408,7 +1422,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <label>Fecha cheque hasta<input type="date" value={to} onChange={event => setTo(event.target.value)} /></label>
         <label>Estado<select value={status} onChange={event => setStatus(event.target.value)}><option value="all">Todos</option><option value="portfolio">En cartera</option><option value="deposited">Depositado</option><option value="collected">Cobrado</option><option value="protested">Protestado</option><option value="voided">Anulado</option></select></label>
       </div>
-      {filtered.length ? <Table headers={["Cliente", "Banco emisor", "N.º cheque", "Factura", "Fecha cheque", "Cobro Facto", "Monto", "Estado"]}>{filtered.map(row => <tr key={row.id}>
+      {filtered.length ? <Table headers={["Cliente", "Banco emisor", "N.º cheque", "Factura", "Fecha cheque", "Cobro Facto", "Monto", "Estado", "Contabilidad"]}>{filtered.map(row => <tr key={row.id}>
         <td data-label="Cliente"><strong>{row.customer_name}</strong></td>
         <td data-label="Banco emisor">{row.bank_name}</td>
         <td data-label="N.º cheque">{row.check_number}</td>
@@ -1417,6 +1431,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <td data-label="Cobro Facto">{row.import_batch_id ? date(row.due_on) : "—"}</td>
         <td data-label="Monto">{clp(row.amount_clp)}</td>
         <td data-label="Estado"><Status value={row.source_status ? `${humanize(row.status)} · Facto ${row.source_status}` : humanize(row.status)} tone={row.status === "collected" ? "success" : row.status === "protested" ? "danger" : "review"} /></td>
+        <td data-label="Contabilidad"><CheckPosting check={row} data={data} busy={busy} runAction={runAction} /></td>
       </tr>)}</Table> : <Empty icon={FileCheck2} text="No hay cheques que coincidan con los filtros." />}
     </section>
     {showForm ? <CheckDialog data={data} busy={busy} close={() => setShowForm(false)} runAction={runAction} /> : null}

@@ -88,13 +88,15 @@ const helpers = functions(source, { HttpError, asObject: x => x || {} }, [
 ]);
 const checks = [];
 const writes = [];
+let concurrentUpdate = false;
 const context = {
   ...helpers, HttpError, asObject: x => x || {}, numeric: x => Number(x || 0),
   expectedBankAccount: async () => ({ id: 'bank' }),
   selectAllRows: async () => checks,
   patchRows: async (_, table, filter, payload) => {
     assert.equal(table, 'accounting_checks');
-    const row = checks.find(check => `id=eq.${check.id}` === filter);
+    const row = checks.find(check => `id=eq.${check.id}&updated_at=eq.${encodeURIComponent(check.updated_at)}` === filter);
+    if (concurrentUpdate || !row) return [];
     Object.assign(row, payload); writes.push(table); return [row];
   },
   insertRows: async (_, table, payload) => {
@@ -123,6 +125,13 @@ assert.equal(checks.length, 1, 'due date changes do not create a second cheque')
 assert.equal(checks[0].status, 'deposited');
 assert.equal(checks[0].bank_evidence_status, 'pending');
 const count = writes.length;
+concurrentUpdate = true;
+await assert.rejects(apply(changed, 'new', '2026-09-14T14:00:00Z'), /cambió durante la importación/);
+concurrentUpdate = false;
+checks[0].receipts = [{ id: 'posted' }];
+await assert.rejects(apply(changed.slice(0,1), 'new', '2026-09-14T14:00:00Z'), /aplicación contable/);
+checks[0].receipts = [];
+assert.equal(writes.length, count);
 await assert.rejects(apply(), /despu/);
 assert.equal(writes.length, count, 'stale workbook makes no changes');
 for (const status of ['collected', 'protested', 'voided']) {
@@ -150,6 +159,38 @@ assert.notEqual(helpers.physicalCheckBusinessKey(withoutTax), helpers.physicalCh
 assert.throws(() => helpers.findExistingFactoCheck([checks[0], { ...checks[0], id: 'ambiguous' }], changed[0].normalized_data), /misma identidad/);
 const contradictory = rows.map((row, i) => ({ ...row, normalized_data: { ...row.normalized_data, check_number: 'new', due_on: i ? '2026-10-01' : '2026-09-30' } }));
 await assert.rejects(apply(contradictory), /contradictorias/);
+
+// Neither manual nor automatic reconciliation can charge the same invoice twice.
+const { confirmReconciliation, reviewFactoCheck } = functions(source, {
+  ...context, requiredUuid: x => x, requiredDate: x => x, positiveNumber: Number,
+  selectRows: async (_, query) => {
+    if (query.startsWith('accounting_bank_transactions?')) return [{ id:'tx', entity_id:'e', amount_clp:5000,
+      bank_account_id:'bank', reconciliation_status:'unmatched', description:'DEPÓSITO CON DOCUMENTOS' }];
+    if (query.startsWith('accounting_reconciliations?')) return [];
+    if (query.startsWith('accounting_receivables?')) return [{ id:'ar', source_document_id:'sale', balance_clp:5000 }];
+    assert.fail(query);
+  },
+  selectAllRows: async () => [{metadata:{allocations:[{source_document_id:'sale'}]}}],
+  readReceivablesControl: async () => ({compared:{batchId:'sales'}}),
+  rpc: async (_, name, params) => {
+    assert.equal(name,'accounting_review_facto_check');
+    assert.equal(params.p_actor,'admin');
+    assert.equal(params.p_sales,'sales');
+    assert.equal(params.p_key,null);
+    assert.equal(params.p_amount,undefined);
+    return {applied:false,reviewKey:'a'.repeat(64)};
+  },
+}, ['confirmReconciliation','reviewFactoCheck']);
+for (const automation of ['manual','exact']) {
+  await assert.rejects(confirmReconciliation({}, {}, {transactionId:'tx',automation,
+    links:[{targetId:'ar',targetType:'receivable',amount:5000}]}), /segundo abono/);
+}
+const request = {entityId:'e',actor:'other',checkId:'check',batchId:'batch',kind:'receipt',amount:7,
+  receivedOn:'2026-02-10',evidence:'Recibo de prueba',preview:true};
+assert.equal((await reviewFactoCheck({}, {id:'admin'}, request)).applied, false);
+await assert.rejects(reviewFactoCheck({}, {}, {...request,confirmed:true}), /Revisa el cheque/);
+await assert.rejects(reviewFactoCheck({}, {}, {...request,transactionId:'tx'}), /Revisa el cheque/);
+await assert.rejects(reviewFactoCheck({}, {}, {...request,preview:undefined,confirmed:true}), /Revisa el cheque/);
 
 // Confirm blocks bad/incomplete batches before reaching consolidation; retries load all rows.
 let batch = { id: 'batch', entity_id: 'entity', source_type: 'CHECKS', status: 'previewed', error_count: 1, row_count: 2 };
