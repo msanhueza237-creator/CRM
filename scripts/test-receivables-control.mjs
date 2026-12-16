@@ -126,4 +126,22 @@ assert.equal(writes.length,1);
 assert.equal(writes[0].idempotencyKey,"bank-reconciliation:r");
 assert.deepEqual(writes[0].lines,[{accountId:"temp",debit:200,credit:0},{accountId:"ar",debit:0,credit:200}]);
 assert.match(source,/route === "reconciliation\/receipt-review"[\s\S]{0,150}requirePermission\(profile, "post"\)[\s\S]{0,80}requirePermission\(profile, "reconcile"\)/);
-console.log("OK: cartera, períodos, cheques, ajustes, reversas, confirmación, asiento único y reintentos.");
+const rpcCalls=[];
+const batch=new Function(...Object.keys(deps),"rpc",compiled+"; return reviewedReceipts")(
+  ...Object.values(deps),async(_,fn,body)=>rpcCalls.push({fn,body}));
+const request=options=>batch({}, {id:"actor"}, {entityId:"e",batchId:"batch",...options});
+const key="a".repeat(64);
+await assert.rejects(request({confirmed:true}));
+await assert.rejects(request({reviewKey:key}));
+await assert.rejects(request({confirmed:true,reviewKey:"stale"}));
+await assert.rejects(request({preview:true,confirmed:true,reviewKey:key}));
+await assert.rejects(request({preview:true,batchId:"old"}));
+assert.equal(rpcCalls.length,0);
+await request({preview:true,actor:"other",amount:1000});
+await request({confirmed:true,reviewKey:key});
+assert.deepEqual(rpcCalls,[null,key].map(p_key=>({fn:"accounting_reviewed_receipts",
+  body:{p_entity:"e",p_actor:"actor",p_batch:"batch",p_key}})));
+const route=source.slice(source.indexOf('route === "reconciliation/reviewed-batch"'),source.indexOf('route === "reconciliation/receipt-review"'));
+assert.ok(route.includes('profile.role !== "administrador"') && route.includes('requirePermission(profile, "post")')
+  && route.includes('requirePermission(profile, "reconcile")'));
+console.log("OK: cartera, períodos, cheques, ajustes, reversas, confirmación, asiento único, lote y reintentos.");

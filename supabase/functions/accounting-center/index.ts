@@ -220,6 +220,16 @@ Deno.serve(async (request) => {
       requirePermission(profile, "post");
       return json(await confirmBankBalance(rest, profile, await readJson(request)), 200, request);
     }
+    if (route === "reconciliation/reviewed-batch" && request.method === "POST") {
+      requirePermission(profile, "post");
+      requirePermission(profile, "reconcile");
+      if (profile.role !== "administrador" || !profile.active || !profile.id)
+        throw new HttpError(403, "Solo administración puede revisar este lote.");
+      const result = await reviewedReceipts(rest, profile, await readJson(request));
+      const response = json(result, 200, request);
+      response.headers.set("Cache-Control", "no-store");
+      return response;
+    }
     if (route === "reconciliation/receipt-review" && request.method === "POST") {
       requirePermission(profile, "post");
       requirePermission(profile, "reconcile");
@@ -4292,6 +4302,28 @@ async function receiptTargets(rest: RestClient, reconciliation: JsonRecord) {
   try { assertReceiptScope(targets, checks, String(adjustments[0]?.entry_date || "") || null); }
   catch (error) { throw new HttpError(409, (error as Error).message); }
   return targets;
+}
+
+async function reviewedReceipts(rest: RestClient, profile: Profile, payload: JsonRecord) {
+  const entityId = requiredUuid(payload.entityId);
+  const batchId = requiredUuid(payload.batchId);
+  const preview = payload.preview === true && payload.confirmed === undefined && payload.reviewKey === undefined;
+  const confirm = payload.confirmed === true && payload.preview === undefined
+    && typeof payload.reviewKey === "string" && /^[a-f0-9]{64}$/.test(payload.reviewKey);
+  if (!preview && !confirm) throw new HttpError(400, "Revisa el lote antes de confirmarlo.");
+  const { compared } = await readReceivablesControl(rest, entityId);
+  if (!compared || compared.batchId !== batchId)
+    throw new HttpError(409, "El corte de Facto no coincide. Actualiza la cartera.");
+  // The private function owns the reviewed manifest. Never accept amounts, targets or an actor from the client.
+  try {
+    return await rpc(rest, "accounting_reviewed_receipts", {
+      p_entity: entityId, p_actor: profile.id, p_batch: batchId, p_key: preview ? null : payload.reviewKey,
+    });
+  } catch {
+    throw new HttpError(409, preview
+      ? "No hay un lote vigente con todos los respaldos verificados."
+      : "No se pudo comprobar el resultado. Actualiza el mayor y revisa los asientos antes de repetir.");
+  }
 }
 
 async function reviewConfirmedReceipt(rest: RestClient, profile: Profile, payload: JsonRecord) {

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { ArrowUpRight, RefreshCw } from "lucide-react";
 import type { ReceivablesControl } from "../../../supabase/functions/accounting-center/receivables-control";
-import { getReceivablesControl, reviewReceipt, postReceipt } from "../../lib/accountingApi";
+import { getReceivablesControl, reviewReceipt, postReceipt, reviewedReceipts, type ReviewedReceipts } from "../../lib/accountingApi";
 import type { ActionViewProps } from "./AccountingCenterPage";
 import type { Balance } from "../../lib/balance8";
 import type { AccountingBootstrap } from "../../types/accounting";
@@ -75,7 +75,76 @@ function ReceiptAction({ data, busy, runAction, id, folio, amount }: ActionViewP
   </div>;
 }
 
+const batchLabels = {
+  reasignar: "Reasignar transferencia", mixto: "Solo transferencia", ficha: "Crear ficha de cobro",
+  apertura: "Saldo de apertura", parcial: "Abono parcial",
+};
+
+function ReviewedBatch({ data, busy, runAction, batchId }: ActionViewProps & { batchId: string }) {
+  const [preview, setPreview] = useState<ReviewedReceipts>();
+  const [waiting, setWaiting] = useState(false);
+  const [error, setError] = useState("");
+  const lock = useRef(false);
+  const disabled = waiting || Boolean(busy);
+  async function review() {
+    if (lock.current || disabled) return;
+    lock.current = true;
+    setWaiting(true);
+    setError("");
+    try {
+      const result = await reviewedReceipts(data.entity.id, batchId, { preview: true });
+      if (result.applied !== false || !result.items.length || !/^[a-f0-9]{64}$/.test(result.reviewKey)
+        || result.entries.length || result.items.some(i => !Number.isSafeInteger(i.amount) || i.amount <= 0)
+        || result.items.reduce((n, i) => n + i.amount, 0) !== result.total)
+        throw new Error("No se comprobó el detalle de los cobros.");
+      setPreview(result);
+    } catch (e) { setError(e instanceof Error ? e.message : "No se pudo revisar el lote."); }
+    finally { lock.current = false; setWaiting(false); }
+  }
+  async function confirm() {
+    if (!preview || lock.current || disabled) return;
+    lock.current = true;
+    setWaiting(true);
+    setPreview(undefined);
+    try {
+      const ok = await runAction("reviewed-batch", async () => {
+        const saved = await reviewedReceipts(data.entity.id, batchId, { confirmed: true, reviewKey: preview.reviewKey });
+        if (!saved.applied || saved.reviewKey !== preview.reviewKey || saved.total !== preview.total
+          || saved.entries.length !== preview.items.length || new Set(saved.entries.map(j => j.entry)).size !== preview.items.length
+          || preview.items.some(i => !saved.entries.some(j => j.entry && j.amount === i.amount && j.folio === i.folio)))
+          throw new Error("Resultado sin verificar. Revisa el mayor antes de repetir.");
+      }, "Cobros contabilizados contra Clientes por " + money(preview.total) + ".");
+      if (!ok) setError("Revisa el mayor antes de repetir.");
+    } finally { lock.current = false; setWaiting(false); }
+  }
+  return <div role="group" aria-label="Lote de cobros revisados">
+    {!preview ? <button type="button" className="secondary-button" disabled={disabled} onClick={() => void review()}>Revisar lote de cobros</button>
+      : <>
+        <h3>{preview.items.length} transferencias · {money(preview.total)}</h3>
+        <p>Debe 2.1.99 · Haber 1.1.10 · Sin nuevos movimientos de banco</p>
+        <div className="accounting-table-wrap">
+          <table className="accounting-center-table">
+            <thead><tr><th>Factura</th><th>Fecha</th><th>Asientos</th><th>Abono</th><th>Saldo Facto</th><th>Tratamiento</th></tr></thead>
+            <tbody>{preview.items.map(i => <tr key={i.bank}>
+              <td data-label="Factura">{i.folio}</td><td data-label="Fecha">{date(i.date)}</td>
+              <td data-label="Asientos">Banco {i.bank}<br />Venta {i.sale}</td>
+              <td data-label="Abono">{money(i.amount)}</td><td data-label="Saldo Facto">{money(i.balance)}</td>
+              <td data-label="Tratamiento">{batchLabels[i.kind]}
+                {i.previous.map(p => <div key={p.folio}>Revertir asignación: {p.folio} por {money(p.amount)}</div>)}
+                {i.checks > 0 && <div>Cheques sin cambios: {money(i.checks)}</div>}
+              </td>
+            </tr>)}</tbody>
+          </table>
+        </div>
+        <button type="button" className="secondary-button" disabled={disabled} onClick={() => setPreview(undefined)}>Cancelar</button>
+        <button type="button" className="primary-button" disabled={disabled} onClick={() => void confirm()}>Contabilizar lote</button>
+      </>}
+    {error && <p role="alert">{error}</p>}
+  </div>;
+}
+
 export function ReceivablesReview({ data, busy, runAction }: ActionViewProps) {
+  const [params] = useSearchParams();
   const [result, setResult] = useState<{ source: AccountingBootstrap; value: ReceivablesControl | null }>();
   const [retry, setRetry] = useState(0);
   const [group, setGroup] = useState("");
@@ -104,6 +173,9 @@ export function ReceivablesReview({ data, busy, runAction }: ActionViewProps) {
       </div>
     </div>
     <p className="accounting-source-note">{comparison(current)}</p>
+    {params.get("loteRevisado") === "1" && current.compared?.batchId && data.profile.role === "administrador"
+      && data.profile.permissions.includes("reconcile") && data.profile.permissions.includes("post")
+      && <ReviewedBatch key={current.compared.batchId} data={data} busy={busy} runAction={runAction} batchId={current.compared.batchId} />}
     {current.compared && current.compared.cutoff !== current.to && <p>Último corte aplicado: {date(current.compared.cutoff)}. Las operaciones posteriores quedan fuera de la comparación.</p>}
     <details>
       <summary>Partidas por revisar ({current.issues.length})</summary>

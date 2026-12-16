@@ -38,6 +38,24 @@ export function getReceivablesControl(entityId: string, signal?: AbortSignal) {
   return accountingRequest<ReceivablesControl>(`receivables/control?entityId=${encodeURIComponent(entityId)}`, { signal });
 }
 
+export type ReviewedReceipts = {
+  reviewKey: string;
+  applied: boolean;
+  total: number;
+  items: Array<{
+    folio: string; date: string; bank: number; sale: number; amount: number; checks: number; balance: number;
+    kind: "reasignar" | "mixto" | "ficha" | "apertura" | "parcial";
+    previous: Array<{ folio: string; amount: number }>;
+  }>;
+  entries: Array<{ entry: number; folio: string; amount: number }>;
+};
+
+export function reviewedReceipts(entityId: string, batchId: string, action: { preview: true } | { confirmed: true; reviewKey: string }) {
+  return accountingRequest<ReviewedReceipts>("reconciliation/reviewed-batch", {
+    method: "POST", body: { entityId, batchId, ...action },
+  });
+}
+
 export function reviewReceipt(entityId: string, reconciliationId: string) {
   return accountingRequest<{ preview: ReceiptReview & { debit: string; credit: string } }>("reconciliation/receipt-review", {
     method: "POST", body: { entityId, reconciliationId, preview: true },
