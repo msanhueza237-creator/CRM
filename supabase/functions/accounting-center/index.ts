@@ -1941,8 +1941,11 @@ async function existingBankDuplicateRows(rest: RestClient, entityId: string, ban
         // Rolling statements can repeat a previously reviewed cross-account pair.
         // Require both the excluded copy and its one active original, not just the amount.
         const excluded = await selectAllRows(rest,
-          `accounting_bank_transactions?select=transaction_date,description,operation_number,amount,currency,balance,metadata&entity_id=eq.${entityId}&bank_account_id=eq.${bankAccount.id}&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=eq.ignored&metadata->>duplicate_reason=eq.verified_statement_overlap&order=id.asc`,
+          `accounting_bank_transactions?select=id,transaction_date,description,operation_number,amount,currency,balance,metadata&entity_id=eq.${entityId}&bank_account_id=eq.${bankAccount.id}&transaction_date=gte.${dates[0]}&transaction_date=lte.${dates[dates.length - 1]}&reconciliation_status=eq.ignored&metadata->>duplicate_of=not.is.null&order=id.asc`,
         );
+        const conflictKeys = new Set(conflicts.map(identity));
+        const legacy = await verifiedLegacyBankCopies(rest, entityId, bankAccount,
+          excluded.filter(copy => conflictKeys.has(identity(copy))));
         const reviewed = new Set<string>();
         for (const row of remaining) {
           const key = identity(row);
@@ -1950,7 +1953,8 @@ async function existingBankDuplicateRows(rest: RestClient, entityId: string, ban
           if (!originals.length) continue;
           const copies = excluded.filter(copy => identity(copy) === key && originals[0].id &&
             asObject(copy.metadata).duplicate_of === originals[0].id);
-          if (originals.length !== 1 || copies.length !== 1 || reviewed.has(key)) {
+          if (originals.length !== 1 || copies.length !== 1 || reviewed.has(key)
+            || (asObject(copies[0].metadata).duplicate_reason !== "verified_statement_overlap" && !legacy.has(String(copies[0].id)))) {
             throw new HttpError(409, "Hay movimientos con la misma fecha, operación, descripción, monto y saldo en otra cuenta del mismo mayor. Revisa las cuentas antes de importar la cartola.");
           }
           reviewed.add(key);
@@ -1960,6 +1964,52 @@ async function existingBankDuplicateRows(rest: RestClient, entityId: string, ban
     }
   }
   return duplicateRows;
+}
+
+// Older CLP reviews stored a pointer to the reversal instead of duplicate_reason.
+// Recheck the actual journals at both preview and confirmation, without rewriting history.
+async function verifiedLegacyBankCopies(rest: RestClient, entityId: string, bank: JsonRecord, copies: JsonRecord[]) {
+  const verified = new Set<string>();
+  if (bank.institution !== "Scotiabank" || bank.currency !== "CLP") return verified;
+  const candidates = copies.filter(copy => {
+    const m = asObject(copy.metadata);
+    return m.duplicate_reason == null && m.ledger_reversal_pending === false && m.duplicate_review && m.ledger_review
+      && m.ledger_reversal_id && copy.id && copy.id !== m.duplicate_of && copy.currency === "CLP"
+      && Number.isSafeInteger(Number(copy.amount)) && Number(copy.amount) !== 0;
+  });
+  for (let i = 0; i < candidates.length; i += 25) {
+    const group = candidates.slice(i, i + 25);
+    const reversals = group.map(copy => requiredUuid(asObject(copy.metadata).ledger_reversal_id));
+    const bankKey = (id: unknown) => "bank-transaction:" + requiredUuid(id);
+    const keys = group.flatMap(copy => [bankKey(copy.id), bankKey(asObject(copy.metadata).duplicate_of)]);
+    const journals = await selectAllRows(rest,
+      `accounting_journal_entries?select=id,entry_date,currency,status,idempotency_key,reversal_of,accounting_journal_lines(account_id,debit_clp,credit_clp)&entity_id=eq.${entityId}&or=(id.in.(${reversals.join(",")}),idempotency_key.in.(${keys.join(",")}))&order=id.asc`,
+    );
+    for (const copy of group) {
+      const m = asObject(copy.metadata);
+      const entries = journals.filter(j => j.entry_date === copy.transaction_date && j.currency === "CLP");
+      const original = entries.filter(j => j.idempotency_key === bankKey(m.duplicate_of));
+      const ignored = entries.filter(j => j.idempotency_key === bankKey(copy.id));
+      const reversal = entries.find(j => j.id === m.ledger_reversal_id);
+      if (original.length !== 1 || original[0].status !== "posted" || original[0].reversal_of
+        || ignored.length !== 1 || ignored[0].status !== "reversed" || ignored[0].reversal_of
+        || reversal?.status !== "posted" || reversal.reversal_of !== ignored[0].id) continue;
+      const lines = (j: JsonRecord, reverse = false) => {
+        if (!Array.isArray(j.accounting_journal_lines) || j.accounting_journal_lines.length !== 2) return "";
+        const rows = j.accounting_journal_lines.map(asObject);
+        const ledger = rows.find(l => l.account_id === bank.ledger_account_id);
+        const other = rows.find(l => l.account_id && l.account_id !== bank.ledger_account_id);
+        const amount = Number(copy.amount) * (reverse ? -1 : 1);
+        return ledger && other && Number(ledger.debit_clp) === Math.max(amount, 0)
+          && Number(ledger.credit_clp) === Math.max(-amount, 0)
+          && Number(other.debit_clp) === Math.max(-amount, 0) && Number(other.credit_clp) === Math.max(amount, 0)
+          ? String(other.account_id) : "";
+      };
+      const counterpart = lines(ignored[0]);
+      if (counterpart && lines(original[0]) === counterpart && lines(reversal, true) === counterpart) verified.add(String(copy.id));
+    }
+  }
+  return verified;
 }
 
 function bankSemanticKey(value: unknown) {

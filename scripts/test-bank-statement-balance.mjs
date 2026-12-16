@@ -112,13 +112,13 @@ test('No automatic adjustment from a shared ledger, partial or uncertain evidenc
 test('An exact overlap in another account blocks the batch without merging; ordinary reimports stay idempotent',async()=>{
   const incoming={transaction_date:'2026-09-01',operation_number:'567',amount:-100,balance:560,currency:'CLP',description:'TEF',row_number:12,fingerprint:'a'};
   let peer={...incoming,id:'row',fingerprint:'b'}, same=[], excluded=[];
-  const check=handler(['existingBankDuplicateRows','bankSemanticKey','bankOperationKey','meaningfulBankReference'],{
+  const check=handler(['existingBankDuplicateRows','verifiedLegacyBankCopies','bankSemanticKey','bankOperationKey','meaningfulBankReference'],{
     asObject:x=>x,requiredUuid:x=>x,numeric:money,normalizeText:x=>x,normalizeDocumentNumber:x=>String(x||''),
     HttpError:class extends Error { constructor(status,message){super(message);this.status=status;} },
     selectAllRows:async(_,q)=>{
       if(q.startsWith('accounting_bank_accounts?')){assert.match(q,/ledger_account_id=eq.ledger/);return [{id:'peer'}];}
       if(q.includes('reconciliation_status=eq.ignored')){
-        assert.match(q,/bank_account_id=eq.bank&.*metadata->>duplicate_reason=eq.verified_statement_overlap/);
+        assert.match(q,/bank_account_id=eq.bank&.*metadata->>duplicate_of=not.is.null/);
         return excluded;
       }
       assert.match(q,/reconciliation_status=neq.ignored/);
@@ -130,6 +130,8 @@ test('An exact overlap in another account blocks the batch without merging; ordi
   excluded=[{...incoming,metadata:{duplicate_of:'wrong'}}];
   await assert.rejects(run,e=>e.status===409);
   excluded=[{...incoming,metadata:{duplicate_of:'row'}}];
+  await assert.rejects(run,e=>e.status===409);
+  excluded=[{...incoming,metadata:{duplicate_of:'row',duplicate_reason:'verified_statement_overlap'}}];
   assert.deepEqual([...(await run())],[12]);
   await assert.rejects(check({},'entity',{id:'bank',institution:'Scotiabank',ledger_account_id:'ledger',currency:'CLP'},
     [incoming,{...incoming,row_number:13}],true),e=>e.status===409);
@@ -138,6 +140,49 @@ test('An exact overlap in another account blocks the batch without merging; ordi
   }
   same=[{...incoming,id:'same'}];peer={...incoming};
   assert.deepEqual([...(await run())],[12]);
+});
+test('Scotiabank CLP: a legacy overlap needs a live original, an excluded copy and its posted reversal',async()=>{
+  const tx={transaction_date:'2026-10-26',operation_number:'1234',amount:-100,balance:600,currency:'CLP',description:'TEF',row_number:12,fingerprint:'a'};
+  const meta={duplicate_of:'other',ledger_reversal_id:'rev',duplicate_review:'review1',ledger_review:'review2',ledger_reversal_pending:false};
+  const journal=(id,status,ref,reversal_of=null)=>({
+    id,status,entry_date:tx.transaction_date,currency:'CLP',idempotency_key:'bank-transaction:'+ref,reversal_of,
+    accounting_journal_lines:[
+      {account_id:'ledger',debit_clp:reversal_of?100:0,credit_clp:reversal_of?0:100},
+      {account_id:'hold',debit_clp:reversal_of?0:100,credit_clp:reversal_of?100:0},
+    ],
+  });
+  const original=journal('kept','posted','other'),copy=journal('ignored','reversed','copy'),rev=journal('rev','posted','unused','ignored');
+  let entries=[original,copy,rev],metadata=meta;
+  const check=handler(['existingBankDuplicateRows','verifiedLegacyBankCopies','bankSemanticKey','bankOperationKey','meaningfulBankReference'],{
+    asObject:x=>x,requiredUuid:x=>x,numeric:money,normalizeText:x=>x,normalizeDocumentNumber:x=>String(x||''),
+    HttpError:class extends Error {constructor(status,message){super(message);this.status=status;}},
+    selectAllRows:async(_,q)=>{
+      assert.match(q,/entity_id=eq.entity/);
+      if(q.startsWith('accounting_bank_accounts?'))return [{id:'peer'}];
+      if(q.startsWith('accounting_journal_entries?')){
+        assert.match(q,/id.in.\(rev\).*bank-transaction:copy,bank-transaction:other/);
+        return entries;
+      }
+      if(q.includes('reconciliation_status=eq.ignored')) return [{...tx,id:'copy',metadata}];
+      return q.includes('bank_account_id=in.(peer)')?[{...tx,id:'other'}]:[];
+    }
+  });
+  const run=()=>check({},'entity',{id:'bank',institution:'Scotiabank',ledger_account_id:'ledger',currency:'CLP'},
+    [tx,{...tx,row_number:13,amount:42,balance:642,operation_number:'2244'}],true);
+  assert.deepEqual([...(await run())],[12]);
+  for(const patch of [{duplicate_reason:'other'},{ledger_reversal_pending:true},{ledger_review:null},{duplicate_of:'copy'}]){
+    metadata={...meta,...patch};
+    await assert.rejects(run,e=>e.status===409);
+  }
+  metadata=meta;
+  for(const broken of [[original,copy],[copy,rev],[{...original,status:'reversed'},copy,rev],
+    [original,{...copy,status:'posted'},rev],[original,copy,{...rev,reversal_of:'other'}],
+    [original,copy,{...rev,entry_date:'2026-10-25'}],[original,copy,{...rev,status:'draft'}],
+    [original,copy,{...rev,accounting_journal_lines:copy.accounting_journal_lines}],
+    [original,copy,{...rev,currency:'USD'}]]){
+    entries=broken;
+    await assert.rejects(run,e=>e.status===409);
+  }
 });
 test('A stale reconciliation screen cannot propose or confirm an excluded copy',async()=>{
   for(const name of ['proposeReconciliation','confirmReconciliation']){
