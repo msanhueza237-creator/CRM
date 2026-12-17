@@ -27,8 +27,12 @@ export function checkDepositCandidates(rows: AccountingBankTransaction[], check:
     String(row.metadata?.classification_locked) !== "true" && /dep[oó]sito.*(document|cheque)/i.test(row.description));
 }
 
+// Ceiling for manually identified partial deposits, never a matching tolerance.
+export const maxLegacyRemainder = 301;
+
 export function legacyCheckCandidates(data: Pick<AccountingBootstrap, "bankAccounts" | "bankTransactions" | "receivables">,
-  check: AccountingCheck, from: string, today: string) {
+  check: AccountingCheck, from: string, today: string, remainder = 0) {
+  if (!Number.isSafeInteger(remainder) || remainder < 0 || remainder > maxLegacyRemainder) return [];
   const old = data.bankAccounts.find(a => a.id === check.settlement_bank_account_id);
   const ar = data.receivables.find(r => r.id === check.receivable_id);
   const until = check.facto_collected_on;
@@ -42,10 +46,11 @@ export function legacyCheckCandidates(data: Pick<AccountingBootstrap, "bankAccou
         t.transaction_date < from || t.transaction_date < check.received_on || t.transaction_date > until ||
         Number(t.debit) !== 0 || Number(t.credit) !== Number(t.amount_clp) || String(t.metadata?.classification_locked) === "true") return false;
     const delta = Number(t.credit) - Number(check.amount_clp);
-    if (bank.institution === "Scotiabank") return (delta === 0 || delta === 1) && rut.length >= 7 &&
+    if (bank.institution === "Scotiabank") return !remainder && (delta === 0 || delta === 1) && rut.length >= 7 &&
       clean(/^TEF (\S+)/i.exec(t.description)?.[1]) === rut;
     return bank.institution === old.institution && bank.ledger_account_id === old.ledger_account_id &&
-      delta === 0 && /dep[oó]sito.*(document|cheque)/i.test(t.description);
+      delta === remainder && (!remainder || !!t.operation_number?.trim()) &&
+      /dep[oó]sito.*(document|cheque)/i.test(t.description);
   });
 }
 

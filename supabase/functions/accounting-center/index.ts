@@ -4774,6 +4774,11 @@ async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: Jso
   const historical = payload.historical === true;
   if (historical ? receipt || typeof payload.replacement !== "boolean" : payload.replacement !== undefined)
     throw new HttpError(400, "Indica si el abono histórico reemplaza al cheque.");
+  const split = payload.partialDeposit === undefined ? null : asObject(payload.partialDeposit);
+  if (split && (!historical || payload.replacement !== false ||
+      typeof split.operation !== "string" || !split.operation.trim() || split.operation.length > 80 ||
+      typeof split.remainder !== "number" || !Number.isSafeInteger(split.remainder) || split.remainder <= 0))
+    throw new HttpError(400, "Revisa la operación y el excedente del depósito histórico.");
   if ((!preview && !confirm) || (!receipt && payload.kind !== "deposit") ||
       (receipt ? payload.transactionId !== undefined : payload.receivedOn !== undefined) ||
       typeof payload.evidence !== "string" || payload.evidence.trim().length < 8 || payload.evidence.length > 240)
@@ -4788,7 +4793,8 @@ async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: Jso
   try {
     result = asObject(await rpc(rest, historical ? "accounting_review_legacy_check" : "accounting_review_facto_check", {
       p_entity: entity, p_actor: profile.id, p_batch: batch, p_check: check,
-      ...(historical ? { p_replacement: payload.replacement } : { p_sales: compared?.batchId ?? null, p_received: received }),
+      ...(historical ? { p_replacement: payload.replacement, ...(split ? { p_split: split } : {}) }
+        : { p_sales: compared?.batchId ?? null, p_received: received }),
       p_deposit: deposit, p_evidence: payload.evidence.trim(), p_key: preview ? null : payload.reviewKey,
     }));
   } catch {

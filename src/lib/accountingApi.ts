@@ -40,7 +40,10 @@ export function getReceivablesControl(entityId: string, signal?: AbortSignal) {
 
 export type CheckPostingInput = {
   entityId: string; checkId: string; batchId: string; evidence: string;
-} & ({ kind: "receipt"; receivedOn: string } | { kind: "deposit"; transactionId: string; historical?: true; replacement?: boolean });
+} & ({ kind: "receipt"; receivedOn: string } | {
+  kind: "deposit"; transactionId: string; historical?: true; replacement?: boolean;
+  partialDeposit?: { operation: string; remainder: number };
+});
 
 export type CheckPostingReview = {
   replacement?: boolean; residual?: number;
