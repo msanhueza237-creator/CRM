@@ -97,4 +97,6 @@ export async function testCheckReview(db, entity, actor, bank) {
   console.log("Cheques: recepción, reintentos, reversión íntegra y depósito sin duplicar verificados.");
   const { testGroupedDeposit } = await import("./test-grouped-deposit.mjs");
   await testGroupedDeposit({ db, entity, actor, bank, single, count, entry, read });
+  const { testLegacyChecks } = await import("./test-legacy-checks.mjs");
+  await testLegacyChecks({ db, entity, actor, bank, single, count, entry, read });
 }

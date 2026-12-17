@@ -5,7 +5,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as icons from "lucide-react";
 import { reportPeriod } from "../src/modules/accounting/reportNavigation.ts";
-import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers } from "../src/modules/accounting/checkPortfolio.ts";
+import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers, checkPostingState } from "../src/modules/accounting/checkPortfolio.ts";
 import { factoFreshnessLabel } from "../src/modules/accounting/factoFreshnessLabel.ts";
 
 const source = await readFile("src/modules/accounting/AccountingCenterPage.tsx", "utf8");
@@ -13,12 +13,21 @@ const tree = ts.createSourceFile("page.tsx", source, ts.ScriptTarget.Latest, tru
 const names = ["FactoView", "ReceivablesView", "PayablesView", "ChecksView", "FactoExcelPreviewDialog", "documentTypeLabel", "factoPreviewColumns", "AccountingImportStatus", "factoImportState"];
 const pieces = tree.statements.filter((node) => names.includes(node.name?.text)
   || (ts.isVariableStatement(node) && node.declarationList.declarations.some((d) => d.name.getText(tree) === "factoExcelProfiles")));
-const code = ts.transpileModule(pieces.map((node) => node.getText(tree)).join("\n"), {
+const controls = ["CheckPosting", "GroupedCheckDeposit"];
+const buttons = [];
+for (const name of controls) {
+  const content = await readFile("src/modules/accounting/" + name + ".tsx", "utf8");
+  const file = ts.createSourceFile(name + ".tsx", content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const component = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
+  buttons.push(component.getText(file).replace(/^export /, ""));
+}
+const code = ts.transpileModule([...pieces.map((node) => node.getText(tree)), ...buttons].join("\n"), {
   compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
 const label = (value) => value || "Sin fecha";
 let params = new URLSearchParams();
 const context = {
+  checkPostingState, ClipboardCheck: icons.ClipboardCheck, ListChecks: icons.ListChecks,
   ReceivablesReview: () => React.createElement("aside", null, "Control de cobranza"),
   React, ...Object.fromEntries(["Upload", "Search", "FileSpreadsheet", "Download", "AlertTriangle", "ShieldCheck", "X", "ScanSearch", "RefreshCw", "Plus", "FileCheck2", "ArrowRight"].map((name) => [name, icons[name]])), useState: React.useState, useEffect: React.useEffect,
   today: () => "2026-09-09", normalize: (text) => String(text).toLowerCase(),
@@ -33,7 +42,7 @@ const context = {
   Table: ({ children }) => React.createElement("table", null, React.createElement("tbody", null, children)),
   factoPreviewColumns: () => ({ headers: [], values: () => [] }),
 };
-const components = new Function(...Object.keys(context), `${code};return {${names.join(",")}};`)(...Object.values(context));
+const components = new Function(...Object.keys(context), `${code};return {${[...names,...controls].join(",")}};`)(...Object.values(context));
 const balanceColumns = components.factoPreviewColumns('facto_unpaid_documents');
 assert.equal(balanceColumns.values({ balance_kind: 'informational', document_type_label: 'Guia de despacho electronica recibida' })[0], 'Informativo · sin deuda');
 assert.equal(balanceColumns.values({ balance_kind: 'payable' })[0], 'Por pagar');
@@ -68,6 +77,17 @@ const checks = renderToStaticMarkup(React.createElement(components.ChecksView, p
 assert.match(checks, /Actualizar cheques desde Excel Facto/);
 assert.match(checks, /aria-controls="checks-excel"/);
 assert.match(checks, /Registrar cheque/);
+const historicalButton = (role, permissions) => renderToStaticMarkup(React.createElement(components.CheckPosting, {
+  ...props, data: { ...data, profile: { role, permissions }, checkPortfolio: { verified: true, batchId: "current" },
+    bankAccounts: [{id: "old", active: false, account_number_masked: "Pendiente cartola Facto"}] },
+  check: { status: "deposited", source_status: "Inactivo", amount_clp: 100, receivable_id: "invoice",
+    settlement_bank_account_id: "old", import_batch_id: "prior", bank_evidence_status: "pending",
+    metadata: { allocations: [{ receivable_id: "invoice" }] },
+    receipts: [{amount_clp: 100, status: "confirmed", allocated_on: "2026-02-10", entry: {status: "posted", entry_number: 1}}] }
+}));
+assert.match(historicalButton("administrador", ["post", "reconcile"]), /Revisar abono histórico/);
+assert.doesNotMatch(historicalButton("vendedor", ["post", "reconcile"]), /Revisar abono histórico/);
+assert.doesNotMatch(historicalButton("administrador", ["post"]), /Revisar abono histórico/);
 const checksData = { ...data, batches: [
   { id: 'checks', source_type: 'CHECKS', import_profile: 'facto_checks_banco_estado', file_name: 'cheques.xlsx', status: 'imported', new_count: 3, duplicate_count: 0, error_count: 0 },
   { id: 'unpaid', source_type: 'COLLECTIONS', import_profile: 'facto_unpaid_documents', file_name: 'impagos.xlsx', status: 'imported' },

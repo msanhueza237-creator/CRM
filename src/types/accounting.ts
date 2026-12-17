@@ -188,6 +188,7 @@ export interface AccountingPayable {
 }
 
 export interface AccountingCheck {
+  facto_collected_on?: string | null;
   receivable_id?: string | null;
   bank_evidence_status?: string;
   receipts?: { amount_clp: number; status: string; allocated_on: string; entry: { entry_number: number; status: string } | null }[];

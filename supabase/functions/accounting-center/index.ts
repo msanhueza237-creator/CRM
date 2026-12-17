@@ -2768,13 +2768,19 @@ async function consolidateFactoCheckRows(
     const check = findExistingFactoCheck(existingChecks, data);
     const amount = rows.reduce((sum, row) => sum + numeric(asObject(row.normalized_data).amount_clp), 0);
     if (check && Array.isArray(check.receipts) && check.receipts.length) {
+      if (asObject(check.metadata).legacy_reconciliation) {
+        if (check.source_status !== data.source_status || check.facto_collected_on !== dateValue(data.due_on))
+          throw new HttpError(409, "El estado o la fecha difieren de la conciliación histórica. Revisa el cheque antes de importar.");
+      }
       const allocations = asObject(check.metadata).allocations;
       const previous = Array.isArray(allocations) ? allocations.map(asObject) : [];
       const changed = previous.length !== rows.length || rows.some((row) => {
         const item = asObject(row.normalized_data);
         const source = findFactoSourceDocument(sourceDocuments, { direction: "sale", document_type: "sales_invoice",
           document_number: item.source_document_number, counterpart_tax_id: item.customer_tax_id });
-        const prior = previous.findIndex(a => source?.id && a.source_document_id === source.id &&
+        const prior = previous.findIndex(a => source?.id && (a.source_document_id === source.id ||
+          (!a.source_document_id && asObject(check.metadata).legacy_reconciliation && a.receivable_id &&
+           a.receivable_id === receivableBySource.get(String(source.id))?.id)) &&
           String(a.source_document_number) === String(item.source_document_number) && numeric(a.amount_clp) === numeric(item.amount_clp));
         if (prior < 0) return true;
         previous.splice(prior, 1);
@@ -2833,7 +2839,7 @@ async function consolidateFactoCheckRows(
     const factoCollected = normalizeText(firstData.source_status).includes("inactivo") && Boolean(collectedOn);
     let check = matchedChecks.get(sourceBusinessKey);
     const previousMetadata = asObject(check?.metadata);
-    const protectedState = check && ["collected", "protested", "voided"].includes(String(check.status));
+    const protectedState = check && ["collected", "protested", "voided", "replaced"].includes(String(check.status));
     const checkPayload = {
       entity_id: entityId,
       receivable_id: check?.receivable_id || allocations.find((allocation) => allocation.receivable_id)?.receivable_id || null,
@@ -4765,6 +4771,9 @@ async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: Jso
   const confirm = payload.confirmed === true && payload.preview === undefined &&
     typeof payload.reviewKey === "string" && /^[a-f0-9]{64}$/.test(payload.reviewKey);
   const receipt = payload.kind === "receipt";
+  const historical = payload.historical === true;
+  if (historical ? receipt || typeof payload.replacement !== "boolean" : payload.replacement !== undefined)
+    throw new HttpError(400, "Indica si el abono histórico reemplaza al cheque.");
   if ((!preview && !confirm) || (!receipt && payload.kind !== "deposit") ||
       (receipt ? payload.transactionId !== undefined : payload.receivedOn !== undefined) ||
       typeof payload.evidence !== "string" || payload.evidence.trim().length < 8 || payload.evidence.length > 240)
@@ -4777,9 +4786,10 @@ async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: Jso
   if (receipt && !compared?.batchId) throw new HttpError(409, "Falta un corte completo y verificado de cuentas por cobrar.");
   let result: JsonRecord;
   try {
-    result = asObject(await rpc(rest, "accounting_review_facto_check", {
-      p_entity: entity, p_actor: profile.id, p_batch: batch, p_check: check, p_sales: compared?.batchId ?? null,
-      p_received: received, p_deposit: deposit, p_evidence: payload.evidence.trim(), p_key: preview ? null : payload.reviewKey,
+    result = asObject(await rpc(rest, historical ? "accounting_review_legacy_check" : "accounting_review_facto_check", {
+      p_entity: entity, p_actor: profile.id, p_batch: batch, p_check: check,
+      ...(historical ? { p_replacement: payload.replacement } : { p_sales: compared?.batchId ?? null, p_received: received }),
+      p_deposit: deposit, p_evidence: payload.evidence.trim(), p_key: preview ? null : payload.reviewKey,
     }));
   } catch {
     throw new HttpError(409, "No se pudo verificar la operación. Actualiza Cheques y revisa el mayor antes de repetir.");
@@ -4971,8 +4981,9 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
     )
     : [];
   const recoveredTransactionById = new Map(recoveredBankTransactions.map((row) => [String(row.id), row]));
-  // Atomic groups cannot be repaired or relabelled as individual deposits.
-  const groupIds = new Set(checks.map(row => String(asObject(row.metadata).deposit_group || "")).filter(Boolean));
+  // Never relabel reviewed groups or historical replacements as ordinary deposits.
+  const groupIds = new Set(checks.map(row => String(asObject(row.metadata).deposit_group ||
+    asObject(row.metadata).legacy_reconciliation || "")).filter(Boolean));
   const groupedTransactions = new Set(existingCheckReconciliations
     .filter(row => groupIds.has(String(row.id))).map(row => String(row.bank_transaction_id)));
   for (const link of existingCheckLinks) {
@@ -5025,7 +5036,7 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
   const repairCandidates: Array<{ check: JsonRecord; deposit: JsonRecord; checkIndex: number; depositIndex: number; days: number; amountDelta: number }> = [];
   for (let checkIndex = 0; checkIndex < checks.length; checkIndex += 1) {
     const check = checks[checkIndex];
-    if (asObject(check.metadata).deposit_group) continue;
+    if (asObject(check.metadata).deposit_group || asObject(check.metadata).legacy_reconciliation) continue;
     const receivedAmount = checkReceiptTotals.get(String(check.id)) || 0;
     if (receivedAmount < numeric(check.amount_clp) - 0.5) continue;
     for (let depositIndex = 0; depositIndex < allBancoEstadoDeposits.length; depositIndex += 1) {
@@ -5184,6 +5195,7 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
   // pointing at the same bank deposit.
   const linkedCheckIds = new Set(existingCheckLinks.map((row) => String(row.target_id || "")).filter(Boolean));
   for (const check of checks) {
+    if (asObject(check.metadata).legacy_reconciliation) continue;
     if (String(check.bank_evidence_status || "pending") !== "matched") continue;
     if (linkedCheckIds.has(String(check.id))) continue;
     await patchRows(rest, "accounting_checks", `id=eq.${check.id}`, {
@@ -5216,7 +5228,7 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
   const candidateRows: Array<{ check: JsonRecord; deposit: JsonRecord; checkIndex: number; depositIndex: number; days: number }> = [];
   for (let checkIndex = 0; checkIndex < checks.length; checkIndex += 1) {
     const check = checks[checkIndex];
-    if (String(check.bank_evidence_status || "pending") === "matched") continue;
+    if (String(check.bank_evidence_status || "pending") === "matched" || asObject(check.metadata).legacy_reconciliation) continue;
     const receivedAmount = checkReceiptTotals.get(String(check.id)) || 0;
     if (receivedAmount < numeric(check.amount_clp) - 0.5) continue;
     for (let depositIndex = 0; depositIndex < deposits.length; depositIndex += 1) {
