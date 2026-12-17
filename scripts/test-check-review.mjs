@@ -95,4 +95,6 @@ export async function testCheckReview(db, entity, actor, bank) {
   assert.deepEqual(checkDepositCandidates([candidate,{...candidate,description:"TEF"},{...candidate,credit:5500},
     {...candidate,reconciliation_status:"matched"}],check,"2026-02-10","2026-02-11"),[candidate]);
   console.log("Cheques: recepción, reintentos, reversión íntegra y depósito sin duplicar verificados.");
+  const { testGroupedDeposit } = await import("./test-grouped-deposit.mjs");
+  await testGroupedDeposit({ db, entity, actor, bank, single, count, entry, read });
 }

@@ -1,6 +1,7 @@
 import type { AccountingBankTransaction, AccountingBootstrap, AccountingCheck } from "../../types/accounting";
 
 export function checkPostingState(check: AccountingCheck) {
+  if (!check.import_batch_id && check.status === "replaced" && check.metadata?.represented_by) return { label: "Respaldo de cheque Facto" };
   if (!check.import_batch_id) return { label: "Registro manual" };
   if (check.status === "collected" && check.bank_evidence_status === "matched") return { label: "Banco conciliado" };
   if (!check.receipts || check.bank_evidence_status !== "pending" ||

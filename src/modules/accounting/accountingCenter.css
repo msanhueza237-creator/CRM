@@ -1235,6 +1235,30 @@ dialog.check-review {
 .check-review .accounting-modal-heading { flex-direction: row; align-items: flex-start; }
 .check-review .accounting-form-grid label { min-width: 0; }
 .check-review .accounting-modal-actions { flex-wrap: wrap; }
+dialog.check-group { width: min(690px, calc(100% - 24px)); }
+.check-group fieldset {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px;
+  margin: 0; padding: 0; min-width: 0; border: 0;
+}
+.check-group label:not(.group-line), .check-group .check-posting-preview {
+  display: grid; gap: 6px; font-size: 14px; line-height: 1.4;
+}
+.check-group select, .check-group textarea { width: 100%; max-width: 100%; min-width: 0; }
+.check-group .group-choices { max-height: min(36dvh, 270px); overflow: auto; }
+.check-group .group-line {
+  display: flex; gap: 10px; align-items: center;
+  padding: 10px 0; border-bottom: 1px solid var(--accounting-line);
+  font-size: 14px; line-height: 1.4;
+}
+.check-group .group-line span { flex: 1; min-width: 0; }
+.check-group .group-line strong { white-space: nowrap; }
+.check-group input[type="checkbox"] {
+  width: 18px; height: 18px; min-height: 0; flex: none; margin: 0; accent-color: var(--accounting-teal);
+}
+.check-group .accounting-modal-actions {
+  position: sticky; bottom: -20px; padding: 12px 0; background: white;
+}
+.accounting-source-actions:has(+ #checks-excel) { flex-wrap: wrap; gap: 10px; }
 .check-posting-preview {
   margin-top: 16px;
   padding: 12px;

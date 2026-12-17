@@ -52,6 +52,24 @@ export function reviewCheck(input: CheckPostingInput, action: { preview: true } 
   return accountingRequest<CheckPostingReview>("checks/review", { method: "POST", body: { ...input, ...action } });
 }
 
+export type DepositGroup = {
+  entityId: string; batchId: string; transactionId: string; checkIds: string[]; evidence: string;
+  prior?: { checkId: string; manualId: string; advanceId: string };
+};
+
+export type DepositReview = {
+  amount: number; date: string; applied: boolean; reviewKey?: string; entryNumber?: number;
+  items: { id: string; number: string; folio: string; amount: number; received: string; instrument: string }[];
+  prior: null | {
+    snapshot: number; date: string; advance: number; advanceDate: string; received: string;
+    amount: number; before: number; after: number; folio: string; number: string;
+  };
+};
+
+export function reviewGroup(input: DepositGroup, action: { preview: true } | { confirmed: true; reviewKey: string }) {
+  return accountingRequest<DepositReview>("checks/review-group", { method: "POST", body: { ...input, ...action } });
+}
+
 export type ReviewedReceipts = {
   reviewKey: string;
   applied: boolean;

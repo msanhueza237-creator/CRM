@@ -220,12 +220,15 @@ Deno.serve(async (request) => {
       requirePermission(profile, "post");
       return json(await confirmBankBalance(rest, profile, await readJson(request)), 200, request);
     }
-    if (route === "checks/review" && request.method === "POST") {
+    if ((route === "checks/review" || route === "checks/review-group") && request.method === "POST") {
       requirePermission(profile, "post");
       requirePermission(profile, "reconcile");
       if (profile.role !== "administrador" || !profile.active || !profile.id)
         throw new HttpError(403, "Solo administración puede contabilizar cheques.");
-      const result = await reviewFactoCheck(rest, profile, await readJson(request));
+      const input = await readJson(request);
+      const result = route === "checks/review-group"
+        ? await reviewDepositGroup(rest, profile, input)
+        : await reviewFactoCheck(rest, profile, input);
       const response = json(result, 200, request);
       response.headers.set("Cache-Control", "no-store");
       return response;
@@ -2074,18 +2077,21 @@ async function readReceivablesControl(rest: RestClient, entityId: string) {
   const [batch, integrations, lines, documents, receivables, checks, links, deposits] = await Promise.all([
     latestAppliedReceivablesBatch(rest, entityId),
     selectRows(rest, "integration_records?select=payload->collections&provider=eq.facto&resource=eq.financial_snapshots&order=updated_at.desc&limit=1"),
-    selectAllRows(rest, `accounting_journal_lines?select=id,debit_clp,credit_clp,${journal}!inner(entry_date,status,source_document_id,idempotency_key)&account_id=eq.${accounts[0].id}&${journal}.entity_id=eq.${entityId}&${journal}.status=in.(posted,reversed)&${journal}.entry_date=gte.${from}&${journal}.entry_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_journal_lines?select=id,debit_clp,credit_clp,${journal}!inner(id,entry_date,status,source_document_id,idempotency_key)&account_id=eq.${accounts[0].id}&${journal}.entity_id=eq.${entityId}&${journal}.status=in.(posted,reversed)&${journal}.entry_date=gte.${from}&${journal}.entry_date=lte.${to}&order=id.asc`),
     selectAllRows(rest, `accounting_source_documents?select=id,external_id,folio,issued_on,document_type,total_clp,counterpart_tax_id,currency,data_quality,references:raw_payload->references&entity_id=eq.${entityId}&source_type=eq.FACTO&document_type=in.(sales_invoice,sales_receipt,sales_credit_note)&status=neq.voided&issued_on=gte.${from}&issued_on=lte.${to}&order=issued_on.desc,id.asc`),
     selectAllRows(rest, `accounting_receivables?select=id,source_document_id,document_number,issued_on,paid_amount_clp&entity_id=eq.${entityId}&order=id.asc`),
     selectAllRows(rest, `accounting_checks?select=id,receivable_id,check_number,received_on,due_on,status,bank_evidence_status,metadata&entity_id=eq.${entityId}&order=id.asc`),
-    selectAllRows(rest, `accounting_reconciliation_links?select=id,target_id,allocated_amount_clp,${rec}!inner(id,matched_amount_clp,${bank}!inner(transaction_date))&target_type=eq.receivable&${rec}.status=eq.confirmed&${rec}.entity_id=eq.${entityId}&${rec}.${bank}.entity_id=eq.${entityId}&${rec}.${bank}.transaction_date=gte.${from}&${rec}.${bank}.transaction_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_reconciliation_links?select=id,target_id,allocated_amount_clp,${rec}!inner(id,matched_amount_clp,${bank}!inner(id,transaction_date))&target_type=eq.receivable&${rec}.status=eq.confirmed&${rec}.entity_id=eq.${entityId}&${rec}.${bank}.entity_id=eq.${entityId}&${rec}.${bank}.transaction_date=gte.${from}&${rec}.${bank}.transaction_date=lte.${to}&order=id.asc`),
     selectAllRows(rest, `accounting_bank_transactions?select=id,transaction_date,amount_clp,description,currency,reconciliation_status,locked:metadata->classification_locked&entity_id=eq.${entityId}&reconciliation_status=eq.unmatched&amount_clp=gt.0&currency=eq.CLP&transaction_date=gte.${from}&transaction_date=lte.${to}&order=id.asc`),
   ]);
   // A snapshot is only comparable when tied to this company's confirmed import.
   const collections = asObject(integrations[0]?.collections);
   const snapshot = batch && collections.source_batch_id === batch.id && collections.as_of === asObject(batch.summary).coverage_to
     && collections.coverage_from === asObject(batch.summary).coverage_from ? collections : {};
-  return buildReceivablesControl({ from, to, account: String(accounts[0].code), lines, documents, receivables, checks, links, deposits, snapshot });
+  const bridgeLines = checks.some(check => asObject(check.metadata).deposit_group)
+    ? await selectAllRows(rest, `accounting_journal_lines?select=debit_clp,credit_clp,metadata,accounting_accounts!inner(classification),${journal}!inner(entry_date,status,source_document_id,idempotency_key)&accounting_accounts.classification=eq.suspense_asset&metadata->>snapshot_id=not.is.null&${journal}.entity_id=eq.${entityId}&${journal}.entry_date=gte.${from}&${journal}.entry_date=lte.${to}&order=id.asc`)
+    : [];
+  return buildReceivablesControl({ from, to, account: String(accounts[0].code), lines, bridgeLines, documents, receivables, checks, links, deposits, snapshot });
 }
 
 async function latestAppliedReceivablesBatch(rest: RestClient, entityId: string) {
@@ -4721,6 +4727,38 @@ function checkSettlementLines(
   return lines;
 }
 
+async function reviewDepositGroup(rest: RestClient, profile: Profile, payload: JsonRecord) {
+  const entity = requiredUuid(payload.entityId);
+  const preview = payload.preview === true && payload.confirmed === undefined && payload.reviewKey === undefined;
+  const confirm = payload.confirmed === true && payload.preview === undefined &&
+    typeof payload.reviewKey === "string" && /^[a-f0-9]{64}$/.test(payload.reviewKey);
+  const ids = Array.isArray(payload.checkIds) ? payload.checkIds.map(id => requiredUuid(id)) : [];
+  if ((!preview && !confirm) || ids.length < 2 || ids.length > 20 || new Set(ids).size !== ids.length ||
+      typeof payload.evidence !== "string" || payload.evidence.trim().length < 8 || payload.evidence.length > 240)
+    throw new HttpError(400, "Revisa los cheques y el respaldo del depósito.");
+  const link = asObject(payload.prior);
+  const prior = payload.prior === undefined ? null : {
+    checkId: requiredUuid(link.checkId), manualId: requiredUuid(link.manualId), advanceId: requiredUuid(link.advanceId),
+  };
+  const sales = prior ? (await readReceivablesControl(rest, entity)).compared?.batchId : null;
+  if (prior && (!sales || !ids.includes(prior.checkId))) throw new HttpError(409, "Verifica el corte de Clientes y el cheque manual.");
+  const params = {
+    p_entity: entity, p_actor: profile.id, p_batch: requiredUuid(payload.batchId), p_checks: ids,
+    p_deposit: requiredUuid(payload.transactionId), p_proof: payload.evidence.trim(),
+    p_prior: prior, p_sales: sales ?? null, p_key: preview ? null : payload.reviewKey,
+  };
+  let result: JsonRecord;
+  try {
+    result = asObject(await rpc(rest, "accounting_review_check_deposit", params));
+  } catch {
+    throw new HttpError(409, "Depósito sin verificar. Actualiza Cheques y revisa el mayor antes de repetir.");
+  }
+  if (result.blocked) throw new HttpError(409, String(result.blocked));
+  if (result.applied !== confirm || (preview && !result.reviewKey) || (confirm && !result.entryNumber))
+    throw new HttpError(409, "Resultado no confirmado. Revisa los asientos antes de repetir.");
+  return result;
+}
+
 async function reviewFactoCheck(rest: RestClient, profile: Profile, payload: JsonRecord) {
   const entity = requiredUuid(payload.entityId);
   const preview = payload.preview === true && payload.confirmed === undefined && payload.reviewKey === undefined;
@@ -4933,7 +4971,12 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
     )
     : [];
   const recoveredTransactionById = new Map(recoveredBankTransactions.map((row) => [String(row.id), row]));
+  // Atomic groups cannot be repaired or relabelled as individual deposits.
+  const groupIds = new Set(checks.map(row => String(asObject(row.metadata).deposit_group || "")).filter(Boolean));
+  const groupedTransactions = new Set(existingCheckReconciliations
+    .filter(row => groupIds.has(String(row.id))).map(row => String(row.bank_transaction_id)));
   for (const link of existingCheckLinks) {
+    if (groupIds.has(String(link.reconciliation_id))) continue;
     const reconciliation = reconciliationById.get(String(link.reconciliation_id || ""));
     if (!reconciliation) continue;
     const transactionId = String(reconciliation.bank_transaction_id || "");
@@ -4970,7 +5013,8 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
     `accounting_bank_transactions?select=*&entity_id=eq.${entityId}&amount_clp=gt.0&reconciliation_status=neq.ignored&order=transaction_date.asc`,
   )).filter((row) => {
     const description = normalizeText(row.description);
-    return bancoEstadoIds.has(String(row.bank_account_id)) && description.includes("deposito") && description.includes("document");
+    return !groupedTransactions.has(String(row.id)) && bancoEstadoIds.has(String(row.bank_account_id)) &&
+      description.includes("deposito") && description.includes("document");
   });
 
   // Facto can report several partial cheques for the same invoice with amounts
@@ -4981,6 +5025,7 @@ async function settleFactoChecks(rest: RestClient, profile: Profile, payload: Js
   const repairCandidates: Array<{ check: JsonRecord; deposit: JsonRecord; checkIndex: number; depositIndex: number; days: number; amountDelta: number }> = [];
   for (let checkIndex = 0; checkIndex < checks.length; checkIndex += 1) {
     const check = checks[checkIndex];
+    if (asObject(check.metadata).deposit_group) continue;
     const receivedAmount = checkReceiptTotals.get(String(check.id)) || 0;
     if (receivedAmount < numeric(check.amount_clp) - 0.5) continue;
     for (let depositIndex = 0; depositIndex < allBancoEstadoDeposits.length; depositIndex += 1) {

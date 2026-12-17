@@ -18,6 +18,7 @@ import { ManagementCostsView, ManagementScenario } from "./ManagementCostsView";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
 import { reportedChecks, checkInstrumentDate, checkInvoiceNumbers, checkDepositCandidates } from "./checkPortfolio";
 import { CheckPosting } from "./CheckPosting";
+import { GroupedCheckDeposit } from "./GroupedCheckDeposit";
 import {
   AlertTriangle,
   ArrowRight,
@@ -1407,7 +1408,10 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
   const filtered = selected.filter((row) => (!query || normalize(`${row.customer_name} ${row.bank_name} ${row.check_number} ${checkInvoiceNumbers(row)}`).includes(normalize(query))) && (!from || checkInstrumentDate(row) >= from) && (!to || checkInstrumentDate(row) <= to) && (status === "all" || row.status === status));
   const total = filtered.filter(row => row.status === "portfolio").reduce((sum, row) => sum + number(row.amount_clp), 0);
   return <div className="accounting-view-stack">
-    <div className="accounting-source-actions"><button className="primary-button" type="button" aria-expanded={showExcel} aria-controls="checks-excel" onClick={() => setShowExcel(!showExcel)}><Upload size={17} />{showExcel ? "Cerrar carga de cheques" : "Actualizar cheques desde Excel Facto"}</button></div>
+    <div className="accounting-source-actions">
+      <GroupedCheckDeposit data={data} busy={busy} runAction={runAction} />
+      <button className="primary-button" type="button" aria-expanded={showExcel} aria-controls="checks-excel" onClick={() => setShowExcel(!showExcel)}><Upload size={17} />{showExcel ? "Cerrar carga de cheques" : "Actualizar cheques desde Excel Facto"}</button>
+    </div>
     <div id="checks-excel" hidden={!showExcel}>{showExcel ? <FactoView data={data} busy={busy} runAction={runAction} excelOnly excelProfile="facto_checks_banco_estado" /> : null}</div>
     <section className="panel">
       <div className="accounting-panel-heading">
@@ -1420,7 +1424,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <SearchField value={query} onChange={setQuery} placeholder="Cliente, banco, cheque o factura" />
         <label>Fecha cheque desde<input type="date" value={from} onChange={event => setFrom(event.target.value)} /></label>
         <label>Fecha cheque hasta<input type="date" value={to} onChange={event => setTo(event.target.value)} /></label>
-        <label>Estado<select value={status} onChange={event => setStatus(event.target.value)}><option value="all">Todos</option><option value="portfolio">En cartera</option><option value="deposited">Depositado</option><option value="collected">Cobrado</option><option value="protested">Protestado</option><option value="voided">Anulado</option></select></label>
+        <label>Estado<select value={status} onChange={event => setStatus(event.target.value)}><option value="all">Todos</option><option value="portfolio">En cartera</option><option value="deposited">Depositado</option><option value="collected">Cobrado</option><option value="protested">Protestado</option><option value="voided">Anulado</option><option value="replaced">Reemplazado o vinculado</option></select></label>
       </div>
       {filtered.length ? <Table headers={["Cliente", "Banco emisor", "N.º cheque", "Factura", "Fecha cheque", "Cobro Facto", "Monto", "Estado", "Contabilidad"]}>{filtered.map(row => <tr key={row.id}>
         <td data-label="Cliente"><strong>{row.customer_name}</strong></td>
@@ -1430,7 +1434,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <td data-label="Fecha cheque">{date(checkInstrumentDate(row))}</td>
         <td data-label="Cobro Facto">{row.import_batch_id ? date(row.due_on) : "—"}</td>
         <td data-label="Monto">{clp(row.amount_clp)}</td>
-        <td data-label="Estado"><Status value={row.source_status ? `${humanize(row.status)} · Facto ${row.source_status}` : humanize(row.status)} tone={row.status === "collected" ? "success" : row.status === "protested" ? "danger" : "review"} /></td>
+        <td data-label="Estado"><Status value={row.status === "replaced" && row.metadata?.represented_by ? "Respaldo vinculado" : row.source_status ? `${humanize(row.status)} · Facto ${row.source_status}` : humanize(row.status)} tone={row.status === "collected" ? "success" : row.status === "protested" ? "danger" : "review"} /></td>
         <td data-label="Contabilidad"><CheckPosting check={row} data={data} busy={busy} runAction={runAction} /></td>
       </tr>)}</Table> : <Empty icon={FileCheck2} text="No hay cheques que coincidan con los filtros." />}
     </section>

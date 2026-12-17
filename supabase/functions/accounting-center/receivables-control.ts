@@ -5,6 +5,7 @@ type Row = Record<string, unknown>;
 type Input = {
   from: string; to: string; account: string; snapshot: Row;
   documents: Row[]; lines: Row[]; links: Row[]; checks: Row[]; receivables: Row[]; deposits: Row[];
+  bridgeLines?: Row[];
 };
 
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
@@ -87,6 +88,21 @@ export function buildReceivablesControl(input: Input) {
     const receivable = ar.get(String(link.target_id));
     const id = String(receivable?.source_document_id || "");
     const before = lastAdjustment && String(receivable?.issued_on || "") <= lastAdjustment;
+    // An advance already absorbed by a Facto cut clears the bridge, never Clientes twice.
+    if (before && !posted.length && id && bank.id && rec.id && Number(link.allocated_amount_clp) === Number(rec.matched_amount_clp)) {
+      const credits = input.bridgeLines?.filter(l => entry(l).idempotency_key === "bank-reconciliation:" + rec.id);
+      if (credits?.length === 1) {
+        const [credit] = credits;
+        const meta = object(credit.metadata);
+        const journal = entry(credit);
+        if (journal.status === "posted" && journal.source_document_id === id && meta.bank_transaction_id === bank.id &&
+          meta.snapshot_id && meta.deposit_group && -ledgerSum(credits) === Number(rec.matched_amount_clp) &&
+          lines.some(l => entry(l).id === meta.snapshot_id && entry(l).status === "posted" && amount(l) < 0 &&
+            entry(l).entry_date === journal.entry_date && String(entry(l).idempotency_key).startsWith("facto-current-state:")) &&
+          checks.some(c => object(c.metadata).deposit_group === meta.deposit_group && c.receivable_id === link.target_id &&
+            c.bank_evidence_status === "matched" && c.status === "collected")) continue;
+      }
+    }
     issues.push({ kind: "bank", id: docs.has(id) ? id : "", folio: String(receivable?.document_number || "Sin vínculo"),
       date: String(bank.transaction_date), amount: Number(link.allocated_amount_clp),
       reconciliationId: covered && !open.has(id) && !posted.length && !before && !checkDocs.has(id) && docs.has(id) ? String(rec.id) : undefined,
