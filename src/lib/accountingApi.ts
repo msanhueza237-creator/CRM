@@ -130,6 +130,27 @@ export function getAccountingBootstrap() {
   return accountingRequest<AccountingBootstrap>("bootstrap");
 }
 
+// El resumen solo trae los 250 asientos más recientes por fecha contable.
+export async function getPendingJournalEntries(entityId: string) {
+  if (!supabase) throw new Error("Conecta Supabase para consultar los pendientes.");
+  const entries: AccountingBootstrap["entries"] = [];
+  const pageSize = 200;
+  let before: number | undefined;
+  for (;;) {
+    let query = supabase.from("accounting_journal_entries")
+      .select("id,entry_number,entry_date,period_id,description,reference,source_type,status,currency,exchange_rate,created_at")
+      .eq("entity_id", entityId)
+      .in("status", ["draft", "suggested", "pending_review", "validated"])
+      .order("entry_number", { ascending: false }).limit(pageSize);
+    if (before !== undefined) query = query.lt("entry_number", before);
+    const { data, error } = await query;
+    if (error) throw new Error("No se pudieron consultar los pendientes del libro.");
+    entries.push(...data);
+    if (data.length < pageSize) return entries;
+    before = data[data.length - 1].entry_number;
+  }
+}
+
 export function verifyMercadoPagoConnection(entityId: string, signal?: AbortSignal) {
   return accountingRequest<MercadoPagoConnection>(`mercado-pago/connection?entityId=${encodeURIComponent(entityId)}`, { signal });
 }

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Calculator, ExternalLink, FileUp, Plus, RefreshCw, Save, Trash2 } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { AccountingBootstrap } from "../../types/accounting";
-import { candidatePayment, closureBlocks, dinTotal, reviewableDin, reviewForDraft, type Din, type TaxForm, type TaxMonth } from "../../lib/monthlyVat";
+import { candidatePayment, closureBlocks, dinTotal, reviewableDin, reviewForDraft, vatAccountProposal, vatReconciliation, type Din, type TaxForm, type TaxMonth } from "../../lib/monthlyVat";
 import { readVat, updateVat } from "../../lib/monthlyVatApi";
 import "./monthlyVat.css";
 
@@ -34,6 +34,7 @@ export function MonthlyVatView({data,refresh}:Props) {
   },[year,reload,entity]);
   const known=months.filter(m=>m.form);
   const last=known[known.length-1]?.form;
+  const bridge=vatReconciliation(known);
   const show=months.find(m=>m.month===selected && m.form) ?? known[known.length-1];
   const pending=preview?.forms.filter(f=>f.month.startsWith(year+"-"))??[];
   function state(f:TaxForm) {
@@ -90,6 +91,19 @@ export function MonthlyVatView({data,refresh}:Props) {
           ["F29 registrados",known.length+" de 12"],["IVA importaciones",last?money(total("imports")):"Sin datos"],
           ["IVA determinado",last?money(total("vat")):"Sin datos"],["Remanente"+(last?" · "+last.month:""),last?money(last.remaining):"Sin datos"],
         ].map(([label,value])=><div key={label}><span>{label}</span><strong>{value}</strong></div>)}</div>
+        {bridge && <details>
+          <summary>Libro y F29 de {monthName(bridge.month)} · Diferencia {money(bridge.difference)}</summary>
+          <div className="vat-scroll"><table><tbody>
+            <tr><th scope="row">Saldo del libro al corte (crédito menos débito)</th><td>{money(bridge.net)}</td></tr>
+            <tr><th scope="row">IVA determinado en {bridge.count} {bridge.count===1?"mes sin cierre":"meses sin cierre"}</th><td>{money(bridge.vat)}</td></tr>
+            <tr><th scope="row">Crédito generado (F29 menos libro)</th><td>{money(bridge.credit)}</td></tr>
+            <tr><th scope="row">Débito fiscal (libro menos F29)</th><td>{money(bridge.debit)}</td></tr>
+            <tr><th scope="row">Reajustes comprobados con UTM</th><td>{money(bridge.indexation)}</td></tr>
+            {!!bridge.unverified && <tr className="vat-warn"><th scope="row">Saldo inicial o arrastre por verificar</th><td>{money(bridge.unverified)}</td></tr>}
+            <tr className="vat-current"><th scope="row">Remanente declarado (77)</th><td>{money(bridge.remaining)}</td></tr>
+          </tbody></table></div>
+          <p>Las diferencias no son asientos ni acreditan deuda o pago.</p>
+        </details>}
         <div className="vat-scroll"><table><thead><tr>{["Período","Débito F29","Crédito sin arrastre","IVA determinado","Remanente","Cartola","Deuda TGR","Cierre IVA"].map(h=><th key={h}>{h}</th>)}</tr></thead>
           <tbody>{months.map(m=><tr key={m.month} className={show?.month===m.month?"vat-current":""}>
             <th scope="row">{m.form?<button type="button" onClick={()=>{
@@ -107,7 +121,7 @@ export function MonthlyVatView({data,refresh}:Props) {
           </tr>)}</tbody></table></div>
       </>}
     </section>
-    {show && show.form && <MonthDetail key={show.month+":"+show.version} month={show} form={show.form} data={data} busy={busy} change={(action,item)=>save(action,[item])}/>}
+    {show && show.form && <MonthDetail key={entity+":"+show.month+":"+show.version+":"+JSON.stringify(show.carryReview)} month={show} form={show.form} data={data} busy={busy} change={(action,item)=>save(action,[item])}/>}
   </div>;
 }
 
@@ -118,13 +132,22 @@ function MonthDetail({month:m,form:f,data,busy,change}:{month:TaxMonth;form:TaxF
   const [confirmed,setConfirmed]=useState(false);
   const [ack,setAck]=useState(false);
   const [defer,setDefer]=useState(false);
+  const [acceptCarry,setAcceptCarry]=useState(false);
   const [reason,setReason]=useState("");
   const rows=data.bankTransactions.filter(tx=>candidatePayment(f,tx));
   const dirty=bankId!==(m.bankId??"") || JSON.stringify(proof)!==JSON.stringify(m.proof) || JSON.stringify(dins)!==JSON.stringify(m.dins);
-  const eligible=!dirty && data.profile.role==="administrador" &&
-    ["reconcile","entry","post"].every(p=>data.profile.permissions.includes(p)) ? reviewableDin(m) : null;
+  const canReview=!dirty && data.profile.role==="administrador" &&
+    ["reconcile","entry","post"].every(p=>data.profile.permissions.includes(p));
+  const eligible=canReview ? reviewableDin(m) : null;
+  const adj=m.carryReview;
+  const kind=adj && adj.amount>0?"gain":"loss";
+  const proposal=adj && !m.entry && !adj.accountCode && canReview && data.profile.permissions.includes("config")
+    ? vatAccountProposal(kind,data.accounts) : null;
+  const canAdjust=canReview && !m.entry && adj?.posted && adj.accountCode &&
+    adj.previous===m.priorCredit && adj.previous+adj.amount===f.carry;
+  const carryReview=canAdjust && acceptCarry ? adj : null;
   const review=eligible && defer ? reviewForDraft(m,reason) : null;
-  const issues=closureBlocks(m,review?.reason);
+  const issues=closureBlocks(m,review?.reason,!!carryReview);
   const identity={month:f.month,version:m.version};
   const edit=(i:number,delta:Partial<Din>)=>setDins(dins.map((item,j)=>i===j?{...item,...delta}:item));
   return <section id="vat-detail" className="panel vat-detail" style={{scrollMarginTop:105}}>
@@ -175,6 +198,16 @@ function MonthDetail({month:m,form:f,data,busy,change}:{month:TaxMonth;form:TaxF
       </fieldset>
     </form>
     <h3>Cierre mensual de IVA</h3>
+    {adj && <div className="vat-din-review">
+      <strong>Reajuste de remanente · {money(adj.amount)}</strong>
+      <p>F29 anterior, folio {adj.folio}: {money(adj.previous)} · UTM de origen {money(adj.fromUtm)} · UTM de destino {money(adj.toUtm)} · Arrastre (504) {money(f.carry)}</p>
+      {m.entry && <p>Cuenta de reajuste: {adj.accountCode}</p>}
+      {proposal && <Link to={"?view=accounts&vatAccount="+kind}>Preparar cuenta {proposal.code} · {proposal.name}</Link>}
+      {!m.entry && !adj.accountCode && !proposal && <p>Revisar en el plan de cuentas la clasificación de {adj.amount>0?"ganancia":"pérdida"} por reajuste de IVA.</p>}
+      {canAdjust && <label className="vat-check"><input type="checkbox" disabled={busy} checked={acceptCarry} onChange={e=>{setAcceptCarry(e.target.checked);setAck(false);}}/>
+        Incluir en el borrador: debe {adj.amount>0?"IVA crédito fiscal":adj.accountCode}, haber {adj.amount>0?adj.accountCode:"IVA crédito fiscal"} por {money(Math.abs(adj.amount))}.
+      </label>}
+    </div>}
     {m.dinReview && <div className="vat-din-review">
       <strong>DIN {m.dinReview.number} · {money(m.dinReview.pending)} en revisión</strong>
       <p>IVA pagado: {money(m.dinReview.paidVat)} · Crédito declarado: {money(m.dinReview.appliedVat)}</p>
@@ -196,7 +229,7 @@ function MonthDetail({month:m,form:f,data,busy,change}:{month:TaxMonth;form:TaxF
       {!issues.length && <>
         <p>Debe: IVA débito fiscal {money(f.debit)}. Haber: IVA crédito fiscal {money(f.debit-f.vat)} e impuestos por pagar {money(f.vat)}.</p>
         <label className="vat-check"><input type="checkbox" checked={ack} onChange={e=>setAck(e.target.checked)}/> Revisé los respaldos y el arrastre. Crear solo un borrador, sin pago.</label>
-        <button className="ghost-button" type="button" disabled={dirty || !ack || busy || !data.profile.permissions.includes("entry")} onClick={()=>void change("draft",review?{...identity,dinReview:review}:identity)}><Calculator size={16}/> Generar borrador de cierre</button>
+        <button className="ghost-button" type="button" disabled={dirty || !ack || busy || !data.profile.permissions.includes("entry")} onClick={()=>void change("draft",{...identity,...(review && {dinReview:review}),...(carryReview && {carryReview})})}><Calculator size={16}/> Generar borrador de cierre</button>
       </>}
     </>}
   </section>;

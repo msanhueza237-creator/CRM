@@ -28,6 +28,13 @@ begin
  return (
   with months as (
    select d::date as m from generate_series(date_trunc('month',p_from::timestamp),p_to::timestamp,interval '1 month') d
+  ), utm(m,pesos) as (
+   -- Mes de vencimiento, no de presentación. Sin los dos valores no se propone ajuste.
+   -- https://www.sii.cl/valores_y_fechas/utm/utm2026.htm
+   values (date '2026-01-01',69751), (date '2026-02-01',69611), (date '2026-03-01',69889),
+          (date '2026-04-01',69889), (date '2026-05-01',70588), (date '2026-06-01',71506),
+          (date '2026-07-01',71649), (date '2026-08-01',71649), (date '2026-09-01',71721),
+          (date '2026-10-01',72151), (date '2026-11-01',72440), (date '2026-12-01',72802)
   ), ledger as (
    select date_trunc('month',e.entry_date::timestamp)::date as m,
     sum(case when a.classification='vat_debit' then l.credit_clp-l.debit_clp else 0 end) as debit,
@@ -40,12 +47,34 @@ begin
    left join public.accounting_vat_months closed on closed.entry_id=e.id and e.status='posted'
    where e.entity_id=p_entity and e.status in ('posted','reversed') and e.entry_date<=p_to
     and a.classification in ('vat_credit','vat_debit') group by 1
+  ), carry as (
+   select u.m, u.pesos as base, n.pesos as dest, prev.form->>'folio' as folio,
+     (prev.form->>'remaining')::numeric as original, pj.status='posted' as posted,
+     round(round((prev.form->>'remaining')::numeric/u.pesos,2)*n.pesos) as adjusted
+   from utm u join utm n on n.m=u.m+interval '1 month'
+   join public.accounting_vat_months prev on prev.entity_id=p_entity and prev.period=u.m-interval '1 month'
+   left join public.accounting_journal_entries pj on pj.entity_id=p_entity and pj.id=prev.entry_id
+   where (prev.form->>'remaining')::numeric>0
   )
   select coalesce(jsonb_agg(jsonb_build_object(
     'month',to_char(ms.m,'YYYY-MM'),'version',coalesce(v.version,0),'form',v.form,'dins',coalesce(v.dins,'[]'),
     'bankId',v.bank_id,'bankDate',b.transaction_date,'bankValid',coalesce(b.currency='CLP' and b.debit=(v.form->>'payable')::numeric
       and b.amount_clp=-b.debit and b.reconciliation_status<>'ignored' and b.transaction_date>=(v.form->>'filed')::date,false),
     'proof',v.proof,'entry',v.entry_id,'status',j.status,
+    'carryReview',case when v.entry_id is not null then (
+      select ev.new_value->'carryReview' from public.accounting_audit_events ev
+       where ev.entity_id=v.entity_id and ev.entity_type='vat_month' and ev.entity_id_text=v.period::text
+        and ev.action='vat.draft' and ev.new_value->>'entry_id'=v.entry_id::text limit 1
+    ) when r.adjusted=(v.form->>'carry')::numeric and r.adjusted>0 and r.adjusted<>r.original then
+      jsonb_build_object('folio',r.folio,'previous',r.original,'fromUtm',r.base,'toUtm',r.dest,
+       'amount',r.adjusted-r.original,'posted',coalesce(r.posted,false),'accountCode',(
+        select min(ac.code) from public.accounting_accounts ac
+         where ac.entity_id=p_entity and ac.active and ac.allows_posting and coalesce(ac.currency,'CLP')='CLP'
+           and ((r.adjusted>r.original and ac.classification='vat_indexation_gain' and ac.account_type='income' and ac.normal_balance='credit')
+             or (r.adjusted<r.original and ac.classification='vat_indexation_loss' and ac.account_type='expense' and ac.normal_balance='debit'))
+         having count(*)=1
+       ))
+    end,
     'dinReview',case when v.entry_id is not null then (
       select ev.new_value->'dinReview' from public.accounting_audit_events ev
       where ev.entity_id=v.entity_id and ev.entity_type='vat_month' and ev.entity_id_text=v.period::text
@@ -59,6 +88,7 @@ begin
       and ms.m>=starts_on and (ms.m+interval '1 month - 1 day')::date<=ends_on)
    ) order by ms.m),'[]'::jsonb)
   from months ms left join ledger l on l.m=ms.m
+  left join carry r on r.m=ms.m
   left join public.accounting_vat_months v on v.entity_id=p_entity and v.period=ms.m
   left join public.accounting_journal_entries j on j.id=v.entry_id and j.entity_id=p_entity
   left join public.accounting_bank_transactions b on b.id=v.bank_id and b.entity_id=p_entity
@@ -75,6 +105,7 @@ declare
  num integer:=0; debit numeric; credits numeric; iva numeric; amount numeric;
  a uuid; c uuid; payable uuid; draft uuid; lines jsonb;
  review jsonb; review_note text;
+ carry_review jsonb; delta numeric:=0; adjustment uuid;
 begin
  if actor is null or not public.accounting_has_permission('accounting.ledger.view')
     or p_action is null or p_action not in ('import','evidence','draft')
@@ -87,6 +118,9 @@ begin
  if rut is null then raise exception 'Empresa no disponible.'; end if;
  for item in select value from jsonb_array_elements(p_items) loop
   review:=null; review_note:=null;
+  if item ? 'carryReview' and p_action<>'draft' then
+   raise exception 'El reajuste de remanente solo corresponde a un borrador de cierre.';
+  end if;
   if item ? 'dinReview' and p_action<>'draft' then
    raise exception 'La revisión DIN solo corresponde a un borrador de cierre.';
   end if;
@@ -152,6 +186,24 @@ begin
     debit:=(f->>'debit')::numeric; credits:=(f->>'credits')::numeric; iva:=(f->>'vat')::numeric;
     select coalesce(sum((x->>'amount')::numeric),0) into amount from jsonb_array_elements(prev.dins) x;
     t:=public.accounting_vat_review(p_entity,m,cutoff)->0;
+    if item ? 'carryReview' then
+     if public.current_role()::text is distinct from 'administrador'
+       or public.accounting_has_permission('accounting.reconcile') is not true
+       or public.accounting_has_permission('accounting.entry.post') is not true then
+       raise exception 'Solo Administración puede incorporar el reajuste del remanente.';
+     end if;
+     carry_review:=t->'carryReview';
+     if item->'carryReview' is distinct from carry_review
+       or carry_review->>'posted' is distinct from 'true' or carry_review->>'accountCode' is null
+       or (carry_review->>'previous')::numeric is distinct from (t->>'priorCredit')::numeric
+       then raise exception 'Verifica el cierre anterior, la UTM y la cuenta de reajuste.'; end if;
+     delta:=(carry_review->>'amount')::numeric;
+     select id into strict adjustment from public.accounting_accounts
+       where entity_id=p_entity and code=carry_review->>'accountCode' and active and allows_posting
+        and coalesce(currency,'CLP')='CLP'
+        and classification=case when delta>0 then 'vat_indexation_gain' else 'vat_indexation_loss' end
+       for share;
+    end if;
     -- La diferencia deja constancia en la auditoría, sin editar el pago ni aumentar el crédito.
     if item ? 'dinReview' then
      if public.current_role()::text is distinct from 'administrador'
@@ -173,15 +225,22 @@ begin
     end if;
     if debit<=0 or (amount<>(f->>'imports')::numeric and review is null)
       or (t->>'priorDebit')::numeric<>0 or (t->>'bookDebit')::numeric<>debit
-      or (t->>'priorCredit')::numeric<>(f->>'carry')::numeric
+      or (t->>'priorCredit')::numeric+delta<>(f->>'carry')::numeric
       or (t->>'bookCredit')::numeric<>credits-(f->>'carry')::numeric
       or exists(select 1 from public.accounting_journal_entries e where e.entity_id=p_entity and e.status not in ('reversed','voided')
         and e.entry_date between m and cutoff and (e.reference='F29 '||(f->>'folio') or e.description ~* '(cierre|liquidaci.n).*(iva|f29)'))
       then raise exception 'Revisar DIN, saldos, arrastre y cierres existentes antes de generar el borrador.'; end if;
     select id into strict a from public.accounting_accounts where entity_id=p_entity and classification='vat_debit' and active and allows_posting;
     lines:=jsonb_build_array(jsonb_build_object('account_id',a,'debit_clp',debit));
-    if debit>iva then
+    if debit>iva or delta<>0 then
      select id into strict c from public.accounting_accounts where entity_id=p_entity and classification='vat_credit' and active and allows_posting;
+    end if;
+    if delta<>0 then
+     lines:=lines||jsonb_build_array(
+      jsonb_build_object('account_id',case when delta>0 then c else adjustment end,'debit_clp',abs(delta),'description','Reajuste de remanente IVA en UTM'),
+      jsonb_build_object('account_id',case when delta>0 then adjustment else c end,'credit_clp',abs(delta),'description','Reajuste de remanente IVA en UTM'));
+    end if;
+    if debit>iva then
      lines:=lines||jsonb_build_array(jsonb_build_object('account_id',c,'credit_clp',debit-iva));
     end if;
     if iva>0 then
@@ -190,6 +249,7 @@ begin
     end if;
     draft:=public.accounting_create_journal_entry(jsonb_build_object('entity_id',p_entity,'entry_date',cutoff,
      'reference','F29 '||(f->>'folio'),'description','Cierre IVA '||(f->>'month')||' según F29, sin pago'||
+       case when delta=0 then '' else '. Reajuste UTM: '||delta::text||' CLP' end||
        case when review is null then '' else '. DIN '||(review->>'number')||': excedente en revisión' end,
      'idempotency_key','vat-close:'||(f->>'month'),'status','draft','lines',lines),actor);
     update public.accounting_vat_months set entry_id=draft,updated_by=actor,updated_at=now(),version=version+1 where entity_id=p_entity and period=m;
@@ -197,7 +257,8 @@ begin
   end if;
   insert into public.accounting_audit_events(entity_id,actor_id,action,entity_type,entity_id_text,previous_value,new_value,reason)
    select p_entity,actor,'vat.'||p_action,'vat_month',m::text,to_jsonb(prev),
-     to_jsonb(v)||case when review is null then '{}'::jsonb else jsonb_build_object('dinReview',review) end,review_note
+     to_jsonb(v)||case when review is null then '{}'::jsonb else jsonb_build_object('dinReview',review) end
+       ||case when carry_review is null then '{}'::jsonb else jsonb_build_object('carryReview',carry_review) end,review_note
    from public.accounting_vat_months v where entity_id=p_entity and period=m;
   num:=num+1;
  end loop;

@@ -7,6 +7,22 @@ export type TaxForm = {
 
 export type Din = { number: string; paid: string; amount: number; proof: string };
 export type DinReview = { number: string; paidVat: number; appliedVat: number; reason: string };
+export type CarryReview = {
+  folio: string; previous: number; fromUtm: number; toUtm: number;
+  amount: number; posted: boolean; accountCode: string | null;
+};
+
+export function vatAccountProposal(kind:string|null,accounts:{code:string;classification:string}[]) {
+  if (kind!=="gain" && kind!=="loss") return null;
+  const gain=kind==="gain";
+  const classification=gain?"vat_indexation_gain":"vat_indexation_loss";
+  const code=gain?"4.1.04":"6.1.04";
+  if (accounts.some(a=>a.classification===classification || a.code===code)) return null;
+  return {
+    code,classification,name:(gain?"Ganancia":"Pérdida")+" por reajuste del remanente de IVA",
+    accountType:gain?"income" as const:"expense" as const,currency:"CLP",allowsPosting:true,
+  };
+}
 export type TreasuryProof = { date: string; debt: number; reference: string };
 export type TaxMonth = {
   month: string; form: TaxForm | null; version: number; dins: Din[];
@@ -15,6 +31,7 @@ export type TaxMonth = {
   bookDebit: number; bookCredit: number; priorDebit: number; priorCredit: number;
   isOpen: boolean;
   dinReview?: (DinReview & { pending: number }) | null;
+  carryReview?: CarryReview | null;
 };
 
 export const normalizedRut = (v: string) => v.toUpperCase().replace(/[.\s-]/g, "");
@@ -87,7 +104,7 @@ export function reviewForDraft(m:TaxMonth,reason:string):DinReview|null {
     ? {...amounts,reason:note} : null;
 }
 
-export function closureBlocks(m:TaxMonth,reason?:string) {
+export function closureBlocks(m:TaxMonth,reason?:string,acceptCarry=false) {
   const f=m.form;
   if (!f) return ["Sin declaración cargada"];
   const issues:string[]=[];
@@ -95,7 +112,15 @@ export function closureBlocks(m:TaxMonth,reason?:string) {
   if (!m.isOpen) issues.push("Período no abierto");
   if (m.priorDebit!==0) issues.push("Débito anterior pendiente");
   if (m.bookDebit!==f.debit) issues.push("Diferencia de débito");
-  if (m.priorCredit!==f.carry || m.bookCredit!==f.credits-f.carry) issues.push("Diferencia de crédito o arrastre; verificar reajustes");
+  if (m.bookCredit!==f.credits-f.carry) issues.push("El crédito del mes no coincide con el F29");
+  const adj=m.carryReview;
+  if (m.priorCredit!==f.carry) {
+    if (!adj || m.priorCredit!==adj.previous || adj.previous+adj.amount!==f.carry)
+      issues.push("El saldo anterior no respalda el arrastre");
+    else if (!adj.posted) issues.push("Falta contabilizar el cierre anterior");
+    else if (!adj.accountCode) issues.push("Falta una cuenta única de reajuste de IVA");
+    else if (!acceptCarry) issues.push("Reajuste del remanente sin confirmar");
+  }
   if (dinTotal(m.dins)!==f.imports && !reviewForDraft(m,reason??"")) issues.push("IVA de importación sin respaldo o con diferencia");
   if (!f.debit) issues.push("Sin débito que liquidar");
   return issues;
@@ -110,6 +135,35 @@ type Charge = Parameters<typeof candidatePayment>[1] & {description:string};
 function fullMonths(months: TaxMonth[], from: string, to: string) {
   return months.filter(m=>m.month+"-01">=from && new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(5),0)).toISOString().slice(0,10)<=to)
     .sort((a,b)=>a.month.localeCompare(b.month));
+}
+
+// Solo meses consecutivos sin cierre. Nunca sumar los remanentes mensuales.
+export function vatReconciliation(months: TaxMonth[]) {
+  const filed=months.filter(m=>m.form).sort((a,b)=>a.month.localeCompare(b.month));
+  const last=filed[filed.length-1];
+  if (!last?.form || last.status==="posted") return null;
+  const open=filed.slice(filed.map(m=>m.status).lastIndexOf("posted")+1);
+  const round=(n:number)=>Math.round(n*10000)/10000;
+  let previous=open[0].priorCredit-open[0].priorDebit;
+  let credit=0,debit=0,vat=0,indexation=0,unverified=0;
+  for (const [i,m] of open.entries()) {
+    if (m.status==="reversed" || m.status==="voided") return null;
+    const preceding=new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(5)-2,1)).toISOString().slice(0,7);
+    if (i>0 && open[i-1].month!==preceding) return null;
+    const f=m.form!;
+    credit+=f.credits-f.carry-m.bookCredit;
+    debit+=m.bookDebit-f.debit;
+    vat+=f.vat;
+    const delta=round(f.carry-previous);
+    if (m.carryReview?.previous===previous && m.carryReview.amount===delta) indexation+=delta;
+    else unverified+=delta;
+    previous=f.remaining;
+  }
+  const net=round(last.priorCredit-last.priorDebit+last.bookCredit-last.bookDebit);
+  const difference=round(last.form.remaining-net);
+  if (round(credit+debit+vat+indexation+unverified)!==difference) return null;
+  return {month:last.month,count:open.length,net,difference,credit:round(credit),debit:round(debit),
+    vat,indexation,unverified:round(unverified),remaining:last.form.remaining};
 }
 
 // El código 77 es un saldo del último F29, no un movimiento ni una suma del período.

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
-import {parseCompact, taxNotes, candidatePayment, closureBlocks,vatAnnex,reviewableDin,reviewForDraft} from '../src/lib/monthlyVat.ts';
+import {parseCompact, taxNotes, candidatePayment, closureBlocks,vatAnnex,reviewableDin,reviewForDraft,vatReconciliation,vatAccountProposal} from '../src/lib/monthlyVat.ts';
 
 const db = new PGlite();
 const admin = randomUUID(), viewer = randomUUID();
@@ -91,7 +91,7 @@ try {
   const entry=(await q('select accounting_create_journal_entry($1) as id',[fixture]))[0].id;
   await q('select accounting_post_journal_entry($1)',[entry]);
   ok(closureBlocks(await jan()),[]);
-  ok(closureBlocks({...await jan(),priorCredit:10,bookCredit:590}).length,1);
+  ok(closureBlocks({...await jan(),priorCredit:10,bookCredit:590}).length,2);
   await db.exec("reset role; update accounting_periods set status='review' where '2026-01-31' between starts_on and ends_on; set role authenticated");
   await reject(save('draft',{...recon,version:2}),/no abierto/);
   await db.exec("reset role; update accounting_periods set status='open' where '2026-01-31' between starts_on and ends_on; set role authenticated");
@@ -173,5 +173,79 @@ try {
   await db.exec('reset role');
   ok((await q('select count(*)::int n from accounting_journal_lines where entry_id=$1',[march.entry]))[0].n,2);
   ok((await q('select reconciliation_status from accounting_bank_transactions where id=$1',[tx.id]))[0].reconciliation_status,'unmatched');
+  // Dos arrastres sintéticos: baja por redondeo y alza al cambiar la UTM.
+  await db.exec('set role authenticated');
+  const readMonth=async month=>(await q("select accounting_vat_review($1,$2,($2::date+interval '1 month - 1 day')::date) as months",[entity,month+'-01']))[0].months[0];
+  async function simulate(n,carry,generated) {
+    const month='2026-0'+n, credits=carry+generated;
+    await save('import',{...third,month,folio:'765433'+n,filed:'2026-'+String(n+1).padStart(2,'0')+'-10',imports:0,carry,credits,remaining:credits-1000});
+    const lines=[{account_id:accounts.vat_debit,credit_clp:1000}];
+    if(generated) lines.push({account_id:accounts.vat_credit,debit_clp:generated});
+    if(generated<1000) lines.push({account_id:accounts.receivables,debit_clp:1000-generated});
+    if(generated>1000) lines.push({account_id:accounts.payables,credit_clp:generated-1000});
+    const id=(await q('select accounting_create_journal_entry($1) as id',[{...fixture,entry_date:month+'-08',lines}]))[0].id;
+    await q('select accounting_post_journal_entry($1)',[id]);
+    return {month,version:1};
+  }
+  const postMonth=async item=>{
+    ok(await save('draft',item),1);
+    const d=await readMonth(item.month);
+    ok(d.status,'draft');
+    await q('select accounting_post_journal_entry($1)',[d.entry]);
+    return readMonth(item.month);
+  };
+  await postMonth(await simulate(4,250,750));
+  await postMonth(await simulate(5,0,1000));
+  const june=await simulate(6,0,221000);
+  const july=await simulate(7,219962,0);
+  const august=await simulate(8,219466,0);
+  ok((await readMonth(july.month)).carryReview.posted,false);
+  await postMonth(june);
+  const noAccount=(await readMonth(july.month)).carryReview;
+  const j=await readMonth(july.month), a=await readMonth(august.month);
+  ok(vatReconciliation([a,j]),{month:'2026-08',count:2,net:218000,difference:466,credit:0,debit:0,vat:0,indexation:466,unverified:0,remaining:218466});
+  ok(vatReconciliation([{...j,carryReview:null},a]).unverified,-38);
+  ok(vatReconciliation([j,{...a,month:'2026-09'}]),null);
+  ok(vatReconciliation([j,{...a,status:'posted'}]),null);
+  ok(vatReconciliation([j,{...a,priorCredit:900}]),null);
+  ok(vatReconciliation([{...j,bookCredit:5},{...a,priorCredit:a.priorCredit+5}]).credit,-5);
+  ok(vatReconciliation([j,{...a,bookDebit:1050}]).debit,50);
+  ok([noAccount.accountCode,noAccount.amount],[null,-38]);
+  await reject(save('draft',{...july,carryReview:noAccount}),/Verifica el cierre/);
+  await db.exec("reset role");
+  ok(vatAccountProposal('other',[]),null);
+  for(const kind of ['loss','gain']) {
+    const {code,name,accountType,classification,currency,allowsPosting}=vatAccountProposal(kind,[]);
+    ok(vatAccountProposal(kind,[{code,classification:'other'}]),null);
+    ok(vatAccountProposal(kind,[{code:'other',classification}]),null);
+    await q(`insert into accounting_accounts(entity_id,code,name,account_type,normal_balance,classification,currency,allows_posting)
+      values ($1,$2,$3,$4,$5,$6,$7,$8)`,[entity,code,name,accountType,accountType==='expense'?'debit':'credit',classification,currency,allowsPosting]);
+  }
+  await db.exec("set role authenticated");
+  for(const [item,delta,code] of [[july,-38,'6.1.04'],[august,504,'4.1.04']]) {
+    const current=await readMonth(item.month);
+    const {carryReview}=current;
+    ok([carryReview.amount,carryReview.accountCode,carryReview.posted],[delta,code,true]);
+    ok(closureBlocks(current).length,1);
+    ok(closureBlocks(current,'',true),[]);
+    ok(closureBlocks({...current,bookCredit:1},'',true).length,1);
+    ok(closureBlocks({...current,priorCredit:1},'',true).length,1);
+    await reject(save('draft',item),/Revisar/);
+    await reject(save('draft',{...item,carryReview:{...carryReview,amount:delta+1}}),/Verifica el cierre/);
+    await reject(save('draft',{...item,carryReview:null}),/Verifica el cierre/);
+    await db.exec("set vat.profile='finanzas'");
+    await reject(save('draft',{...item,carryReview}),/Administración/);
+    await db.exec("set vat.profile='administrador'");
+    const closed=await postMonth({...item,carryReview});
+    ok(closed.carryReview,carryReview);
+    ok(closed.bookCredit,0);
+    await reject(save('draft',{...item,version:closed.version,carryReview}),/existe/);
+    await db.exec("reset role");
+    ok((await q('select (l.credit_clp-l.debit_clp)::int net from accounting_journal_lines l join accounting_accounts a on a.id=l.account_id where l.entry_id=$1 and a.code=$2',[closed.entry,code]))[0].net,delta);
+    await db.exec("set role authenticated");
+  }
+  ok((await readMonth('2026-09')).priorCredit,218466);
+  await simulate(9,218467,0);
+  ok((await readMonth('2026-09')).carryReview,null);
   console.log('IVA mensual: '+checks+' controles correctos.');
 } finally {await db.close();}

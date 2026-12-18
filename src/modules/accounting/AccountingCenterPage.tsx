@@ -6,7 +6,7 @@ import { reportPeriod } from "./reportNavigation";
 import { headings, prepareBalance, type Balance } from "../../lib/balance8";
 import { MonthlyVatView } from "./MonthlyVatView";
 import { readVat } from "../../lib/monthlyVatApi";
-import { vatAnnex } from "../../lib/monthlyVat";
+import { vatAnnex, vatAccountProposal } from "../../lib/monthlyVat";
 import { DashboardDetailView } from "./DashboardDetailView";
 import { LoansView } from "./LoansView";
 import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
@@ -63,6 +63,7 @@ import {
   exportAccountingExcel,
   exportAccountingPdf,
   getAccountingLedgerCoverage,
+  getPendingJournalEntries,
   getReceivablesControl,
   getAccountingFactoReceivablesSyncRun,
   getAccountingFactoExcelPreview,
@@ -525,6 +526,10 @@ function compactClp(value: number) {
 }
 
 function AccountsView({ data, busy, runAction }: ActionViewProps) {
+  const [params,setParams]=useSearchParams();
+  const kind=params.get("vatAccount");
+  const proposal=data.profile.role==="administrador" && data.profile.permissions.includes("config") &&
+    data.entity.functional_currency==="CLP" ? vatAccountProposal(kind,data.accounts) : null;
   const [search, setSearch] = useState("");
   const [showForm, setShowForm] = useState(false);
   const rows = data.accounts.filter((row) => normalize(`${row.code} ${row.name} ${row.classification}`).includes(normalize(search)));
@@ -534,12 +539,14 @@ function AccountsView({ data, busy, runAction }: ActionViewProps) {
       <Table headers={["Código", "Cuenta", "Tipo", "Clasificación", "Moneda", "Movimiento"]}>
         {rows.map((row) => <tr key={row.id}><td data-label="Código"><strong>{row.code}</strong></td><td data-label="Cuenta">{row.name}</td><td data-label="Tipo">{accountType(row.account_type)}</td><td data-label="Clasificación">{humanize(row.classification)}</td><td data-label="Moneda">{row.currency || data.entity.functional_currency}</td><td data-label="Movimiento"><Status value={row.allows_posting ? "Imputable" : "Agrupadora"} tone={row.allows_posting ? "success" : "neutral"} /></td></tr>)}
       </Table>
-    </section>{showForm ? <AccountDialog data={data} busy={busy} close={() => setShowForm(false)} runAction={runAction} /> : null}</div>
+    </section>{showForm || proposal ? <AccountDialog key={proposal?.classification??"manual"}
+      data={data} busy={busy} proposal={proposal} runAction={runAction}
+      close={() => {setShowForm(false);if(proposal)setParams({view:"vat"},{replace:true});}} /> : null}</div>
   );
 }
 
-function AccountDialog({ data, busy, close, runAction }: ActionViewProps & { close: () => void }) {
-  const [form, setForm] = useState({ code: "", name: "", parentId: "", accountType: "asset" as AccountingAccount["account_type"], classification: "other", currency: "", allowsPosting: true });
+function AccountDialog({ data, busy, close, runAction, proposal }: ActionViewProps & { close: () => void; proposal: ReturnType<typeof vatAccountProposal> }) {
+  const [form, setForm] = useState({ code: "", name: "", parentId: "", accountType: "asset" as AccountingAccount["account_type"], classification: "other", currency: "", allowsPosting: true, ...proposal });
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (await runAction("create-account", () => createAccountingAccount({ entityId: data.entity.id, ...form }), "Cuenta contable creada y registrada en auditoría.")) close();
@@ -548,6 +555,22 @@ function AccountDialog({ data, busy, close, runAction }: ActionViewProps & { clo
 }
 
 function LedgerView({ data, busy, runAction }: ActionViewProps) {
+  const [pending, setPending] = useState<{
+    source: AccountingJournalEntry[]; entity: string; rows: AccountingJournalEntry[] | null;
+  } | null>(null);
+  const entity = data.entity.id;
+  const recent = data.entries;
+  useEffect(() => {
+    let active = true;
+    getPendingJournalEntries(entity).then(
+      rows => { if (active) setPending({ source: recent, entity, rows }); },
+      () => { if (active) setPending({ source: recent, entity, rows: null }); },
+    );
+    return () => { active = false; };
+  }, [entity, recent]);
+  const rows = pending?.source === recent && pending.entity === entity ? pending.rows : undefined;
+  const pendingIds = new Set(rows?.map(entry => entry.id));
+  const entries = rows ? [...rows, ...recent.filter(entry => !pendingIds.has(entry.id))] : recent;
   const [showForm, setShowForm] = useState(false);
   const [from, setFrom] = useState("2026-01-01");
   const [to, setTo] = useState(today());
@@ -591,8 +614,10 @@ function LedgerView({ data, busy, runAction }: ActionViewProps) {
       </section>
       <section className="panel">
         <div className="accounting-panel-heading"><div><p>Libro central</p><h2>Asientos contables</h2><span>Los asientos contabilizados son inmutables; una corrección genera una reversa.</span></div><button className="primary-button" type="button" onClick={() => setShowForm(true)}><Plus size={17} /> Nuevo asiento</button></div>
+        {rows === null && <p role="alert">No se pudieron consultar los pendientes anteriores. Solo se muestran los asientos recientes.</p>}
+        {rows === undefined && <p role="status">Consultando pendientes de todos los períodos…</p>}
         <Table headers={["N.º", "Fecha", "Glosa", "Referencia", "Origen", "Estado", "Acción"]}>
-          {data.entries.map((entry) => <tr key={entry.id}><td data-label="N.º">{entry.entry_number}</td><td data-label="Fecha">{date(entry.entry_date)}</td><td data-label="Glosa"><strong>{entry.description}</strong></td><td data-label="Referencia">{entry.reference || "—"}</td><td data-label="Origen">{entry.source_type}</td><td data-label="Estado"><Status value={journalStatus(entry.status)} tone={entry.status === "posted" ? "success" : entry.status === "reversed" ? "danger" : "review"} /></td><td data-label="Acción">{["validated", "pending_review", "draft", "suggested"].includes(entry.status) ? <button className="small-command" disabled={Boolean(busy)} type="button" onClick={() => void runAction(`post-${entry.id}`, () => postAccountingEntry(entry.id), "Asiento contabilizado y auditado.")}>{busy === `post-${entry.id}` ? "Contabilizando…" : "Contabilizar"}</button> : entry.status === "posted" ? <button className="small-command danger" disabled={Boolean(busy)} type="button" onClick={() => void reverse(entry)}>{busy === `reverse-${entry.id}` ? "Reversando…" : "Reversar"}</button> : "—"}</td></tr>)}
+          {entries.map((entry) => <tr key={entry.id}><td data-label="N.º">{entry.entry_number}</td><td data-label="Fecha">{date(entry.entry_date)}</td><td data-label="Glosa"><strong>{entry.description}</strong></td><td data-label="Referencia">{entry.reference || "—"}</td><td data-label="Origen">{entry.source_type}</td><td data-label="Estado"><Status value={journalStatus(entry.status)} tone={entry.status === "posted" ? "success" : entry.status === "reversed" ? "danger" : "review"} /></td><td data-label="Acción">{["validated", "pending_review", "draft", "suggested"].includes(entry.status) ? <button className="small-command" disabled={Boolean(busy)} type="button" onClick={() => void runAction(`post-${entry.id}`, () => postAccountingEntry(entry.id), "Asiento contabilizado y auditado.")}>{busy === `post-${entry.id}` ? "Contabilizando…" : "Contabilizar"}</button> : entry.status === "posted" ? <button className="small-command danger" disabled={Boolean(busy)} type="button" onClick={() => void reverse(entry)}>{busy === `reverse-${entry.id}` ? "Reversando…" : "Reversar"}</button> : "—"}</td></tr>)}
         </Table>
       </section>
       {showForm ? <JournalDialog data={data} busy={busy} close={() => setShowForm(false)} runAction={runAction} /> : null}
