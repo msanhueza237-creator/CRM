@@ -29,6 +29,7 @@ import { dashboardSalesComparison, previousSalesCutoff } from "./dashboard-sales
 import { dashboardPurchaseEvidence, dashboardDocumentTotals, dashboardPendingInternationalEvidence, dashboardPendingPurchaseTotals } from "./dashboard-purchases.ts";
 import { factoHeader, factoIdentity, factoReferenceLabel, factoPostingDate, isPostableFactoDocument, assertFactoDocumentNotRejected } from "./facto-document-policy.ts";
 import { readSourceDocumentSummaries } from "./source-document-read-model.ts";
+import { bankPurchaseConflict, bankVatConflict } from "./bank-vat-review.ts";
 import { foreignDocumentaryReviewPreview, foreignDocumentaryReviewKey } from "./foreign-documentary-review.ts";
 import { normalizeFactoDocument } from "./facto-document-normalization.ts";
 import { confirmedCostSourceIds, assertExistingFactoCost, originalCostRelatedNotes } from "./facto-cost-evidence.ts";
@@ -287,7 +288,10 @@ Deno.serve(async (request) => {
     if (route === "entries/post" && request.method === "POST") {
       requirePermission(profile, "post");
       const payload = await readJson(request);
-      return json({ id: await rpc(rest, "accounting_post_journal_entry", { p_entry_id: requiredUuid(payload.entryId) }) }, 200, request);
+      const entryId = requiredUuid(payload.entryId);
+      const conflict = await bankVatConflict(path => selectRows(rest, path), entryId);
+      if (conflict) throw new HttpError(409, conflict);
+      return json({ id: await rpc(rest, "accounting_post_journal_entry", { p_entry_id: entryId }) }, 200, request);
     }
     if (route === "entries/reverse" && request.method === "POST") {
       requirePermission(profile, "post");
@@ -4134,6 +4138,8 @@ async function postFactoDocument(
   const sale = type.startsWith("sales_");
   const purchase = type.startsWith("purchase_");
   if (!isPostableFactoDocument(document)) throw new Error(`Documento Facto no validado o con dirección/tipo incompatible: ${type || "sin tipo"}.`);
+  const conflict = await bankPurchaseConflict(path => selectRows(rest, path), document);
+  if (conflict) throw new HttpError(409, conflict);
   const total = Math.round(Math.abs(numeric(document.total_clp)) * 10000) / 10000;
   if (total <= 0) throw new Error("El documento no tiene total CLP válido.");
   const exchangeRate = document.currency === "CLP" ? 1 : numeric(document.exchange_rate);
