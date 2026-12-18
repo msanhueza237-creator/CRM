@@ -58,6 +58,9 @@
 .overview-bar-group .purchases > i { display: block; width: 100%; flex-shrink: 0; }
 .overview-bar-group > .purchases.unavailable { border-bottom: 2px dotted #829497; }
 .overview-chart-link { display: inline-flex; align-items: center; gap: 10px; font-size: 12px; font-weight: 700; margin-top: 12px; padding: 7px 0; }
+.overview-vat { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 14px; padding: 13px 0; margin-top: 12px; border-top: 1px solid #d5e2e1; font-size: 14px; color: #155c59; }
+.overview-vat span { display: inline-flex; align-items: center; gap: 4px; }
+.overview-vat:hover span { text-decoration: underline; }
 .overview-period { display: grid; gap: 4px; font-size: 11px; color: #526d72; }
 .overview-period select { width: 175px; max-width: 100%; padding: 9px 11px; border: 1px solid #bfcfd3; border-radius: 5px; background: white; font: inherit; font-size: 13px; color: #29494f; }
 .overview-results { border-left: 1px solid #d5e2e4; padding: 16px 0 0 24px; }

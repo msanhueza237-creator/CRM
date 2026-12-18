@@ -107,8 +107,25 @@ export function candidatePayment(f:TaxForm, tx:{currency:string; debit:number; a
 }
 
 type Charge = Parameters<typeof candidatePayment>[1] & {description:string};
+function fullMonths(months: TaxMonth[], from: string, to: string) {
+  return months.filter(m=>m.month+"-01">=from && new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(5),0)).toISOString().slice(0,10)<=to)
+    .sort((a,b)=>a.month.localeCompare(b.month));
+}
+
+// El código 77 es un saldo del último F29, no un movimiento ni una suma del período.
+export function declaredVat(months: TaxMonth[], from: string, to: string) {
+  const filed = fullMonths(months,from,to).filter(m => m.form);
+  const last = filed[filed.length-1];
+  if (!last?.form || !Number.isSafeInteger(last.form.remaining) || last.form.remaining < 0) return null;
+  const amount = "$" + last.form.remaining.toLocaleString("es-CL");
+  const pending = filed.filter(m => m.status !== "posted").length;
+  const status = pending === 0 ? "F29 registrados con cierre" : pending === 1 ? "1 cierre pendiente" : pending + " cierres pendientes";
+  const label = "Remanente de IVA declarado (F29) · " + last.month + ": " + amount;
+  return { amount, month: last.month, status, label, caption: label + " · " + status + " · Informativo, no se suma al balance" };
+}
+
 export function vatAnnex(months:TaxMonth[],from:string,to:string,transactions:Charge[]) {
-  const full=months.filter(m=>m.month+"-01">=from && new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(5),0)).toISOString().slice(0,10)<=to);
+  const full=fullMonths(months,from,to);
   if(!full.some(m=>m.form))return null;
   const rows=full.map(m=>{
     const f=m.form;
@@ -128,12 +145,12 @@ export function vatAnnex(months:TaxMonth[],from:string,to:string,transactions:Ch
   ];
   const differences=full.filter(m=>m.form && !m.dinReview && m.form.imports!==dinTotal(m.dins));
   if (differences.length) lines.push("IVA de importación pendiente de cotejo con DIN: "+differences.map(m=>m.month).join(", ")+".");
-  return {headings:["Mes","Débito","Dif. débito","Crédito mes","Dif. crédito","Importación","IVA DIN","IVA determ.","Remanente","F29 total","Deuda TGR","Cartola"],rows,notes,lines};
+  return {declared:declaredVat(full,from,to),headings:["Mes","Débito","Dif. débito","Crédito mes","Dif. crédito","Importación","IVA DIN","IVA determ.","Remanente","F29 total","Deuda TGR","Cartola"],rows,notes,lines};
 }
 
 export function taxNotes(months:TaxMonth[], from:string, to:string) {
   const clp=(n:number)=>"$"+n.toLocaleString("es-CL",{maximumFractionDigits:4});
-  const included=months.filter(m=>m.form && m.month+"-01">=from && new Date(Date.UTC(+m.month.slice(0,4),+m.month.slice(5),0)).toISOString().slice(0,10)<=to);
+  const included=fullMonths(months,from,to).filter(m=>m.form);
   if (!included.length) return [];
   const last=included[included.length-1];
   const sum=(field:"vat"|"imports"|"debit")=>clp(included.reduce((n,m)=>n+m.form![field],0));

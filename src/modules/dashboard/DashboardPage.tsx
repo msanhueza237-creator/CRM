@@ -1,5 +1,7 @@
 import { Link, useSearchParams } from "react-router-dom";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { declaredVat } from "../../lib/monthlyVat";
+import { readVat } from "../../lib/monthlyVatApi";
 import { ArrowUpRight, ArrowRight, Bot, CircleDollarSign, Landmark, Ship, Palette, RefreshCw, UsersRound, AlertTriangle, PackageSearch, FileCheck2, Sparkles, BarChart3, ShoppingCart, ChevronDown } from "lucide-react";
 import type { AccountingDashboardTotals } from "../../types/accounting";
 import { useAuth } from "../auth/AuthContext";
@@ -26,6 +28,22 @@ function purchaseAmounts(totals: AccountingDashboardTotals | null | undefined) {
   const height = hasBreakdown ? Math.max(0, domestic) + Math.max(0, international) : Math.max(0, net ?? 0);
   return { domestic, international, net, hasBreakdown, height };
 }
+function DeclaredVatLink({ entity, asOf }: { entity: string; asOf: string }) {
+  const [value,setValue] = useState("Consultando IVA declarado…");
+  useEffect(() => {
+    let active = true;
+    const from = (Number(asOf.slice(0,4))-1)+"-01-01";
+    readVat(entity,from,asOf).then(months => {
+      const last = declaredVat(months,from,asOf);
+      if (active) setValue(last ? last.label+" · "+last.status : "Sin F29 para meses completos desde "+from);
+    }).catch(() => { if (active) setValue("Remanente de IVA no disponible · Revisar F29"); });
+    return () => { active = false; };
+  }, [entity,asOf]);
+  return <Link className="overview-vat" to={financial("vat")}>
+    <strong>{value}</strong><span>IVA y F29 <ArrowUpRight size={16} /></span>
+  </Link>;
+}
+
 export function DashboardPage() {
   const { user } = useAuth();
   const { data, loading, refresh } = useDashboardOverview(user?.role, user?.id);
@@ -97,6 +115,7 @@ export function DashboardPage() {
         <Kpi to="/finanzas-contabilidad?view=checks&status=portfolio" icon={FileCheck2} title="Cheques en cartera" value={money(f?.summary.checks_portfolio)} detail="No incluidos en dinero disponible" tone="violet" />
       </div>
       {f?.bankReality?.asOf && <Link className="overview-chart-link" to={financial("banks")}>Último respaldo bancario: {date(f.bankReality.asOf)} · revisar fecha de cada cuenta <ArrowUpRight size={16} /></Link>}
+      {f?.entity?.id && !data.financeStale && <DeclaredVatLink key={user?.id+":"+f.entity.id+":"+data.financeReadAt} entity={f.entity.id} asOf={f.summary.as_of} />}
       {f?.factoFreshness?.stale && <Link className="overview-inline-alert" to={financial("facto")}><AlertTriangle size={16} /> Hay información de Facto pendiente de consolidar <ArrowRight size={16} /></Link>}
     </section>}
     {financeAccess && <InventoryOverview refreshedAt={data.readAt} userId={user?.id || ""} />}

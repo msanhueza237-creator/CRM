@@ -1564,6 +1564,10 @@ function BalanceReportSummary({ balance }: { balance: Balance }) {
       <div className="accounting-balance-result"><span>Ganancias del período</span><strong>{money(footer[0].values[7])}</strong></div>
       <div className={`accounting-balance-result principal ${net < 0 ? "negative" : ""}`}><span>{footer[1].name}</span><strong>{money(Math.abs(net))}</strong></div>
       <div className="accounting-balance-result balanced"><span>Cuadratura</span><strong>Balance cuadrado</strong></div>
+      {balance.tax?.declared && <div className="accounting-balance-result" style={{gridColumn:"1 / -1"}}>
+        <strong>{balance.tax.declared.label}</strong>
+        <span>{balance.tax.declared.status} · Saldo tributario informativo, no se suma al balance.</span>
+      </div>}
       <p style={{gridColumn:"1 / -1"}}>La cuadratura es aritmética. El IVA débito fiscal no representa por sí solo deuda exigible. <Link to="?view=vat">Revisar IVA y F29</Link></p>
       <div className="accounting-treasury-reconciliation">
         {treasury.map(([label,value],i) => <div key={label}><span>{i === 0 ? "Disponible bancario verificado" : label}</span><strong>{money(value)}</strong></div>)}

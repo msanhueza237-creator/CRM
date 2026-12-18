@@ -26,7 +26,7 @@ export function balanceWorkbook(b: Balance) {
       alignment: { vertical: "middle", horizontal: i<2 ? "left" : "right" } },
   }));
   const lines = ["Balance general de ocho columnas", b.company + "     RUT " + b.rut,
-    b.period + "     /     Provisorio en pesos chilenos (CLP)",
+    b.period + "     /     Provisorio en pesos chilenos (CLP)" + (b.tax?.declared ? "     /     " + b.tax.declared.caption : ""),
     "Fuente: CRM Climactiva. El pasivo incluye el patrimonio. Las cifras en azul corresponden a débitos y créditos del informe original."];
   lines.forEach((text,i) => {
     sheet.mergeCells(i+1,1,i+1,10);

@@ -4,6 +4,7 @@ import ExcelJS from "exceljs";
 import { prepareBalance } from "../src/lib/balance8.ts";
 import { balancePdf } from "../src/lib/balance8Pdf.ts";
 import { balanceWorkbook } from "../src/lib/balance8Excel.ts";
+import { declaredVat, vatAnnex } from "../src/lib/monthlyVat.ts";
 
 const data = {
   entity: { legal_name: "Empresa de prueba", tax_id: "1-9" },
@@ -33,6 +34,28 @@ function fixture(sales, cost) {
   };
 }
 const build = report => prepareBalance(report,data,"2025-01-01","2025-04-30");
+test("F29: último mes completo, sin sumar saldos ni alterar la cuadratura", async () => {
+  const from = "2025-01-01", to = "2025-04-18";
+  const month = (month, remaining, status) => ({
+    month, status, form: {remaining,carry:0,credits:remaining+100,debit:100,vat:0,payable:0,imports:0},
+    bookCredit:100,bookDebit:100,dins:[],
+  });
+  const months = [month("2025-03",125000,"draft"),month("2025-01",10000,"posted"),
+    month("2025-04",300000,"posted"),{month:"2025-02",form:null}];
+  const b = build(fixture(450,200));
+  const totals = structuredClone(b.footer);
+  b.tax = vatAnnex(months,from,to,[]);
+  assert.match(b.tax.declared.caption,/2025-03: \$125\.000 · 1 cierre pendiente/);
+  assert.equal(b.tax.rows.length,3);
+  assert.equal(balancePdf(b).getNumberOfPages(),3);
+  const sheet = balanceWorkbook(b).getWorksheet("Balance");
+  assert.ok(sheet.getCell("A3").value.includes(b.tax.declared.caption));
+  assert.equal(sheet.getCell("A12").result,"Sumas iguales");
+  assert.deepEqual(b.footer,totals);
+  assert.equal(declaredVat([{month:"2025-02",form:null}],from,to),null);
+  assert.equal(declaredVat([month("2025-03",0,"posted")],from,to).amount,"$0");
+  assert.equal(declaredVat([month("2025-03",null,"posted")],from,to),null);
+});
 for (const [sales,cost,label] of [[450,200,"Utilidad del período"],[120,220,"Pérdida del período"],[10,10,"Sin utilidad ni pérdida"]]) {
   test(label + ": PDF y Excel",async () => {
     const b = build(fixture(sales,cost));

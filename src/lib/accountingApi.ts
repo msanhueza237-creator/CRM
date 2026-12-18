@@ -204,7 +204,7 @@ export function postAccountingLoan(input: LoanPosting) {
 
 export function getAccountingOverview(signal?: AbortSignal) {
   return readFinancialSnapshot(async attemptSignal => {
-    const result = await accountingRequest<Pick<AccountingBootstrap, "summary" | "dashboard" | "bankReality" | "factoFreshness">>("summary", { signal: attemptSignal });
+    const result = await accountingRequest<Pick<AccountingBootstrap, "summary" | "dashboard" | "bankReality" | "factoFreshness"> & {entity?: {id: string}}>("summary", { signal: attemptSignal });
     if (!result?.summary || !result?.dashboard || typeof result.summary.as_of !== "string") {
       throw new FinancialReadError("El resumen financiero recibido no es válido.", 502);
     }

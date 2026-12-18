@@ -38,6 +38,7 @@ export function balancePdf(b: Balance) {
   edges.push(right);
   function columns() {
     header(title);
+    if (b.tax?.declared) text(left,65,b.tax.declared.caption,8.5,true,teal,"left",width-155);
     fill(left,72,width,16,ink);
     fill(left,88,width,16,"#E4EBEE");
     groups.forEach((label, i) => {
