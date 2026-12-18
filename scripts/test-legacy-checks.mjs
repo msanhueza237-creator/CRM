@@ -133,4 +133,6 @@ export async function testLegacyChecks({db,entity,actor,bank,single,count,entry,
   assert.deepEqual(legacyCheckCandidates(data,k,date,date,1),[]);
   assert.match(checkPostingState({status:"replaced",metadata:{transfer_replacement:true}}).label,/transferencia/);
   console.log("Cheques históricos: depósito exacto y parcial, excedentes, ambigüedad, reemplazo, auditoría e idempotencia verificados.");
+  const { testDepositReassignment } = await import("./test-deposit-reassignment.mjs");
+  await testDepositReassignment({db,entity,actor,single,count,entry,read,row,tax,date,old});
 }
