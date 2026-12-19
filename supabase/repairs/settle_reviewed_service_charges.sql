@@ -190,7 +190,9 @@ begin
           where t.entity_id=org and t.id<>tx.id and b.ledger_account_id=processor
           and (t.operation_number=tx.operation_number or t.metadata->>'mercado_pago_event_key'=tx.metadata->>'mercado_pago_event_key'))
         or exists(select from accounting_journal_entries j where j.entity_id=org and
-          (j.reference=tx.operation_number or position(tx.operation_number in j.description)>0
+          (j.reference=tx.operation_number
+           -- Only the exact, already verified draft can mention its own proposed charges.
+           or (j.id is distinct from purchase and position(tx.operation_number in j.description)>0)
            or position(tx.id::text in j.idempotency_key)>0))
         or exists(select from accounting_journal_entries j join accounting_journal_lines l on l.entry_id=j.id
           where j.entity_id=org and j.entry_date=tx.transaction_date and l.account_id=processor and l.credit_clp=tx.debit)

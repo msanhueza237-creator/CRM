@@ -61,7 +61,7 @@ try {
       item.draftRef='review-'+folio;
       const lines=[['6.1.01',100],['1.1.30',19],['2.1.01',-119]].map(([k,v])=>
         ({account_id:accounts[k],debit_clp:Math.max(0,v),credit_clp:Math.max(0,-v)}));
-      const payload={entity_id:entity,entry_date:start,description:'test',reference:item.draftRef,status:'pending_review',lines};
+      const payload={entity_id:entity,entry_date:start,description:'Revisar los cargos charge1 y charge2',reference:item.draftRef,status:'pending_review',lines};
       const [{draft}]=await q('select accounting_create_journal_entry($1) draft',[payload]);
       item.draft=(await q('select entry_number::int as n from accounting_journal_entries where id=$1',[draft]))[0].n;
     }
@@ -97,6 +97,9 @@ try {
     try{await db.exec(change);await reject(()=>run(true),pattern)}finally{await db.exec('rollback')}
     ok(await state(),[1,0,0,0,119]);
   };
+  await stopped(`insert into accounting_journal_entries(entity_id,period_id,entry_date,description,idempotency_key)
+    select entity_id,period_id,entry_date,'Otro asiento para charge1','other' from accounting_journal_entries`,
+    /Cargo duplicado/);
   await stopped("update accounting_journal_lines set debit_clp=101 where debit_clp=100",/Respaldo/);
   await stopped("update accounting_bank_transactions set reconciliation_status='matched' where operation_number='charge4'",/Respaldo/);
   await stopped("update accounting_periods set status='closed' where starts_on='2025-03-01'",/no rows/);
