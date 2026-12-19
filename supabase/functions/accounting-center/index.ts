@@ -13,6 +13,8 @@ import { verifyGenericUnpaidSources, assertUnpaidRowsMatch, verifiedUnpaidFormat
 import { reportedPurchaseSources } from "./facto-reported-purchase.ts";
 import {
   buildSuggestedAllocationPlan,
+  hasExistingPaymentReference,
+  reconciliationEntryKeys,
   rankReconciliationCandidates,
   selectVerifiedExactAllocation,
   type ReconciliationDocumentInput,
@@ -3205,10 +3207,10 @@ async function postPendingReconciliationsForTransactions(rest: RestClient, profi
   if (!transactionIds.length) return { posted: 0, errors: [] };
   const context = await postingContext(rest, entityId);
   const [reconciliations, entries] = await Promise.all([
-    selectAllRows(rest, `accounting_reconciliations?select=*,accounting_bank_transactions!inner(*)&entity_id=eq.${entityId}&status=eq.confirmed&bank_transaction_id=in.(${transactionIds.join(",")})`),
-    selectAllRows(rest, `accounting_journal_entries?select=idempotency_key&entity_id=eq.${entityId}&status=in.(posted,reversed)`),
+    selectAllRows(rest, `accounting_reconciliations?select=*,accounting_reconciliation_links(target_type,target_reference,allocated_amount_clp),accounting_bank_transactions!inner(*)&entity_id=eq.${entityId}&status=eq.confirmed&bank_transaction_id=in.(${transactionIds.join(",")})`),
+    selectAllRows(rest, `accounting_journal_entries?select=id,idempotency_key,status,entry_date&entity_id=eq.${entityId}&status=in.(posted,reversed)`),
   ]);
-  const keys = new Set(entries.map((entry) => String(entry.idempotency_key || "")));
+  const keys = reconciliationEntryKeys(entries, reconciliations);
   let posted = 0;
   const errors: JsonRecord[] = [];
   for (const reconciliation of reconciliations) {
@@ -3702,11 +3704,11 @@ async function accountingLedgerCoverage(rest: RestClient, payload: JsonRecord) {
   if (from > to) throw new HttpError(400, "La fecha inicial no puede ser posterior a la final.");
   const [documents, entries, reconciliations, bankTransactions] = await Promise.all([
     selectAllRows(rest, `accounting_source_documents?select=id,document_type,total_clp,net_amount,tax_amount,exchange_rate,data_quality,status,raw_payload&entity_id=eq.${entityId}&source_type=eq.FACTO&issued_on=gte.${from}&issued_on=lte.${to}&data_quality=eq.validated`).then(rows => rows.filter(isPostableFactoDocument)),
-    selectAllRows(rest, `accounting_journal_entries?select=id,idempotency_key,status&entity_id=eq.${entityId}&entry_date=gte.${from}&entry_date=lte.${to}&order=id.asc`),
-    selectAllRows(rest, `accounting_reconciliations?select=id,bank_transaction_id,matched_amount_clp,status,accounting_bank_transactions!inner(transaction_date)&entity_id=eq.${entityId}&status=eq.confirmed&accounting_bank_transactions.transaction_date=gte.${from}&accounting_bank_transactions.transaction_date=lte.${to}`),
+    selectAllRows(rest, `accounting_journal_entries?select=id,idempotency_key,status,entry_date&entity_id=eq.${entityId}&entry_date=gte.${from}&entry_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_reconciliations?select=id,bank_transaction_id,matched_amount_clp,status,accounting_reconciliation_links(target_type,target_reference,allocated_amount_clp),accounting_bank_transactions!inner(transaction_date,amount_clp)&entity_id=eq.${entityId}&status=eq.confirmed&accounting_bank_transactions.transaction_date=gte.${from}&accounting_bank_transactions.transaction_date=lte.${to}`),
     selectAllRows(rest, `accounting_bank_transactions?select=id,amount_clp,reconciliation_status&entity_id=eq.${entityId}&transaction_date=gte.${from}&transaction_date=lte.${to}&reconciliation_status=neq.ignored`),
   ]);
-  const entryKeys = new Set(entries.map((entry) => String(entry.idempotency_key || "")));
+  const entryKeys = reconciliationEntryKeys(entries, reconciliations);
   const missingFacto = documents.filter((document) => !entryKeys.has(`facto-document:${document.id}`));
   const missingReconciliations = reconciliations.filter((row) => !entryKeys.has(`bank-reconciliation:${row.id}`));
   const directlyPostedByTransaction = postedReconciliationAmounts(reconciliations, entryKeys);
@@ -4053,14 +4055,14 @@ async function prepareAccountingLedger(rest: RestClient, profile: Profile, paylo
   const batchSize = Math.min(Math.max(Math.trunc(numeric(payload.batchSize) || 50), 1), 200);
   const [documents, reconciliations, bankTransactions, entries, accounts, periods, bankAccounts] = await Promise.all([
     selectAllRows(rest, `accounting_source_documents?select=*&entity_id=eq.${entityId}&source_type=eq.FACTO&issued_on=gte.${from}&issued_on=lte.${to}&data_quality=eq.validated&order=issued_on.asc`),
-    selectAllRows(rest, `accounting_reconciliations?select=*,accounting_bank_transactions!inner(*)&entity_id=eq.${entityId}&status=eq.confirmed&accounting_bank_transactions.transaction_date=gte.${from}&accounting_bank_transactions.transaction_date=lte.${to}&order=confirmed_at.asc`),
+    selectAllRows(rest, `accounting_reconciliations?select=*,accounting_reconciliation_links(target_type,target_reference,allocated_amount_clp),accounting_bank_transactions!inner(*)&entity_id=eq.${entityId}&status=eq.confirmed&accounting_bank_transactions.transaction_date=gte.${from}&accounting_bank_transactions.transaction_date=lte.${to}&order=confirmed_at.asc`),
     selectAllRows(rest, `accounting_bank_transactions?select=*&entity_id=eq.${entityId}&transaction_date=gte.${from}&transaction_date=lte.${to}&reconciliation_status=neq.ignored&order=transaction_date.asc,created_at.asc`),
-    selectAllRows(rest, `accounting_journal_entries?select=id,idempotency_key,status&entity_id=eq.${entityId}&entry_date=gte.${from}&entry_date=lte.${to}&order=id.asc`),
+    selectAllRows(rest, `accounting_journal_entries?select=id,idempotency_key,status,entry_date&entity_id=eq.${entityId}&entry_date=gte.${from}&entry_date=lte.${to}&order=id.asc`),
     selectAllRows(rest, `accounting_accounts?select=id,classification,active,allows_posting&entity_id=eq.${entityId}&active=eq.true&allows_posting=eq.true`),
     selectAllRows(rest, `accounting_periods?select=id,starts_on,ends_on,status&entity_id=eq.${entityId}&status=neq.closed`),
     selectAllRows(rest, `accounting_bank_accounts?select=id,ledger_account_id&entity_id=eq.${entityId}`),
   ]);
-  const entryKeys = new Set(entries.map((entry) => String(entry.idempotency_key || "")));
+  const entryKeys = reconciliationEntryKeys(entries, reconciliations);
   const accountByClassification = new Map(accounts.map((account) => [String(account.classification), String(account.id)]));
   const bankLedgerById = new Map(bankAccounts.map((account) => [String(account.id), String(account.ledger_account_id)]));
   const directlyPostedByTransaction = postedReconciliationAmounts(reconciliations, entryKeys);
@@ -4507,6 +4509,7 @@ async function postConfirmedReconciliation(
   accounts: Map<string, string>,
 ) {
   const transaction = asObject(reconciliation.accounting_bank_transactions);
+  if (hasExistingPaymentReference(reconciliation)) throw new HttpError(409, "El pago ya tiene un asiento de importación vinculado.");
   const amount = Math.round(numeric(reconciliation.matched_amount_clp) * 10000) / 10000;
   if (amount <= 0) throw new Error("La conciliación no tiene monto válido.");
   const incoming = numeric(transaction.amount_clp) > 0;

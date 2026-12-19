@@ -1,5 +1,36 @@
 export type ReconciliationTargetType = "receivable" | "payable";
 
+type LedgerRow = Record<string, unknown>;
+const postedPayablePrefix = "posted-payable:";
+
+export function hasExistingPaymentReference(row: LedgerRow) {
+  return Array.isArray(row.accounting_reconciliation_links) && row.accounting_reconciliation_links.some(
+    (link) => String(link.target_reference || "").startsWith(postedPayablePrefix),
+  );
+}
+
+// A reviewed import payment can already have its own posted voucher. Never post it twice.
+export function reconciliationEntryKeys(entries: LedgerRow[], reconciliations: LedgerRow[]) {
+  const keys = new Set(entries.map((entry) => String(entry.idempotency_key || "")));
+  const imports = new Map(entries.filter((entry) => entry.status === "posted"
+    && String(entry.idempotency_key).startsWith("clima-import:")).map((entry) => [entry.id, entry]));
+  const used = new Set<unknown>();
+  for (const row of reconciliations) {
+    if (!hasExistingPaymentReference(row)) continue;
+    const links = row.accounting_reconciliation_links as LedgerRow[];
+    const bank = row.accounting_bank_transactions as LedgerRow;
+    const entry = imports.get(String(links[0].target_reference).slice(postedPayablePrefix.length));
+    const amount = Number(row.matched_amount_clp);
+    if (!entry || !bank || links.length !== 1 || links[0].target_type !== "payable"
+      || row.status !== "confirmed" || !entry.entry_date || entry.entry_date !== bank.transaction_date
+      || !(amount > 0) || amount !== -Number(bank.amount_clp) || amount !== Number(links[0].allocated_amount_clp)
+      || used.has(entry.id)) throw new Error("Revisar la conciliación del pago de importación ya contabilizado.");
+    used.add(entry.id);
+    keys.add(`bank-reconciliation:${row.id}`);
+  }
+  return keys;
+}
+
 export interface ReconciliationTransactionInput {
   amountClp: number;
   transactionDate: string;

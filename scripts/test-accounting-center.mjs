@@ -15,6 +15,7 @@ import {
   buildSuggestedAllocationPlan,
   extractChileanTaxIds,
   rankReconciliationCandidates,
+  reconciliationEntryKeys,
   selectUniqueExactReconciliation,
   selectVerifiedExactAllocation,
 } from "../supabase/functions/accounting-center/reconciliation-engine.ts";
@@ -760,6 +761,22 @@ const bankNumberOnly = rankReconciliationCandidates(
   [{ ...reconciliationDocuments[0], documentNumber: "1577" }], 300_000,
 );
 assert.equal(selectVerifiedExactAllocation(bankNumberOnly, 300_000), null);
+
+const previouslyPosted = { id: "existing", status: "posted", idempotency_key: "clima-import:test", entry_date: "2026-02-01" };
+const reviewedLink = {
+  id: "verified", status: "confirmed", matched_amount_clp: 1300,
+  accounting_bank_transactions: { transaction_date: "2026-02-01", amount_clp: -1300 },
+  accounting_reconciliation_links: [{ target_type: "payable", target_reference: "posted-payable:existing", allocated_amount_clp: 1300 }],
+};
+const entryKeysForTest = reconciliationEntryKeys([previouslyPosted], [reviewedLink, { id: "regular" }]);
+assert.ok(entryKeysForTest.has("bank-reconciliation:verified"));
+assert.ok(entryKeysForTest.has("clima-import:test"));
+assert.ok(!entryKeysForTest.has("bank-reconciliation:regular"));
+assert.throws(() => reconciliationEntryKeys([], [reviewedLink]));
+assert.throws(() => reconciliationEntryKeys([previouslyPosted], [reviewedLink, reviewedLink]));
+assert.throws(() => reconciliationEntryKeys([previouslyPosted], [{ ...reviewedLink, matched_amount_clp: 1234 }]));
+assert.throws(() => reconciliationEntryKeys([{ ...previouslyPosted, status: "reversed" }], [reviewedLink]));
+assert.throws(() => reconciliationEntryKeys([{ ...previouslyPosted, entry_date: "2026-03-05" }], [reviewedLink]));
 
 // Test after the issue date too: the date guard alone cannot rule out a commission.
 for (const [description, reference, operationNumber, folio] of [
