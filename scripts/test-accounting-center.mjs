@@ -761,6 +761,33 @@ const bankNumberOnly = rankReconciliationCandidates(
 );
 assert.equal(selectVerifiedExactAllocation(bankNumberOnly, 300_000), null);
 
+// Test after the issue date too: the date guard alone cannot rule out a commission.
+for (const [description, reference, operationNumber, folio] of [
+  ["Abono - Liberación de dinero", "Comisión: -1443", "123456789", "1443"],
+  ["Transferencia", "Comisión: 1443", null, "1443"],
+  ["Pago factura", "1443", null, "1443"],
+  ["TEF 12.345.678 - 5 Transporte", null, "5", "5"],
+  ["TEF 12345678-3 tercero", null, "3", "3"],
+  ["Pago factura 2026-03-15", null, null, "2026"],
+  ["Pago factura 1443,50", null, null, "1443"],
+  ["Pago factura 12.345.678-5", null, null, "12345678"],
+  ["Transferencia", null, "1443", "1443"],
+]) {
+  const ranked = rankReconciliationCandidates(
+    { ...reconciliationTransaction, description, reference, operationNumber },
+    [{ ...shortPurchase, documentNumber: folio }], 37_972,
+  );
+  assert.ok(!ranked.some(candidate => candidate.signals.document));
+  assert.equal(selectVerifiedExactAllocation(ranked, 37_972), null);
+}
+for (const reference of ["Factura N° 1443", "Folio: 1443", "Invoice 1443"]) {
+  const ranked = rankReconciliationCandidates(
+    { ...reconciliationTransaction, description: "Transferencia", reference },
+    [{ ...shortPurchase, documentNumber: "1443" }], 37_972,
+  );
+  assert.ok(selectVerifiedExactAllocation(ranked, 37_972));
+}
+
 const db = new PGlite();
 const adminId = "00000000-0000-4000-8000-000000000001";
 

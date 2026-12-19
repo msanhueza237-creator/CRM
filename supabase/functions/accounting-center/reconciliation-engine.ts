@@ -94,7 +94,7 @@ export function isValidChileanTaxId(value: unknown) {
   return verifier === expected;
 }
 
-const taxIdPattern = /\b(?:\d{1,2}(?:\.\d{3}){2}|\d{7,8})-[0-9kK]\b/g;
+const taxIdPattern = /\b(?:\d{1,2}(?:\.\d{3}){2}|\d{7,8})\s*-\s*[0-9kK]\b/g;
 
 export function extractChileanTaxIds(value: unknown) {
   const text = String(value ?? "");
@@ -159,7 +159,18 @@ export function rankReconciliationCandidates<T>(
 ) {
   // A bank operation number and the check digit of a RUT are not invoice references.
   const transactionText = [transaction.description, transaction.reference].filter(Boolean).join(" ");
-  const normalizedTransaction = normalizeReconciliationText(transactionText.replace(taxIdPattern, " "));
+  // Keep fields separate: a fee, date, or transfer reference must not complete a folio.
+  const fields = [transaction.description, transaction.reference].map((field) => {
+    const masked = (field || "").replace(taxIdPattern, " rut ")
+      .replace(/\b\d+(?:[.,:/-]\d+)+\b/g, " valor ");
+    return " " + normalizeReconciliationText(masked) + " ";
+  });
+  const explicitFolios = new Set<string>();
+  for (const field of fields) {
+    for (const match of field.matchAll(/\b(?:factura|fact|folio|invoice|fac|fc|boleta|documento|doc|f) (?:n |no |nro |numero )?(\d+)\b/g)) {
+      explicitFolios.add(match[1]);
+    }
+  }
   const transactionTaxIds = extractChileanTaxIds(transactionText);
   const transactionDated = validDay(transaction.transactionDate);
   const amount = Math.max(0, Math.abs(availableAmount));
@@ -168,10 +179,9 @@ export function rankReconciliationCandidates<T>(
     const taxId = normalizeChileanTaxId(document.counterpartyTaxId);
     const taxIdMatch = Boolean(taxId && transactionTaxIds.includes(taxId));
     const documentNumber = normalizeReconciliationText(document.documentNumber);
-    const shortFolio = /^\d{1,3}$/.test(documentNumber);
-    const documentMatch = shortFolio
-      ? taxIdMatch && new RegExp("\\b(?:factura|fact|folio|invoice|fac) (?:n |nro |numero )?" + documentNumber + "\\b").test(normalizedTransaction)
-      : Boolean(documentNumber && (" " + normalizedTransaction + " ").includes(" " + documentNumber + " "));
+    const documentMatch = /^\d+$/.test(documentNumber)
+      ? (documentNumber.length > 3 || taxIdMatch) && explicitFolios.has(documentNumber)
+      : Boolean(documentNumber && fields.some((field) => field.includes(" " + documentNumber + " ")));
     const identityConflict = transactionTaxIds.length > 1 || (transactionTaxIds.length === 1 && !taxIdMatch);
     const dateMissing = !transactionDated || !validDay(document.issuedOn);
     const advance = !dateMissing && transaction.transactionDate < document.issuedOn;
