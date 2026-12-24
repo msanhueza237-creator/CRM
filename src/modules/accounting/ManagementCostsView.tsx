@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Check, FileCheck2, LoaderCircle, Plus, RefreshCw, Search, Upload, X } from "lucide-react";
 import type { AccountingBootstrap } from "../../types/accounting";
 import type { ManagementCostInput, ManagementCostLine, ManagementCostPreview, ManagementCostReview, ManagementCostScenario } from "../../../supabase/functions/_shared/management-cost-contract";
+import { isShippingLine } from "../../../supabase/functions/_shared/management-cost-contract";
 import { confirmManagementCosts, getManagementCostDraft, getManagementCostReviews, previewManagementCosts } from "../../lib/accountingApi";
 import { exactDocumentLink } from "./dashboardNavigation";
 import "./managementCosts.css";
@@ -53,9 +54,15 @@ export function ManagementCostsView({ data, refresh }: { data: AccountingBootstr
     const lines = draft.lines.map((line, i) => {
       if (i !== index) return line;
       const next = { ...line, ...update };
+      if (next.method === "excluded_shipping") return { ...next, costClp: 0 };
       return { ...next, costClp: Math.round(next.method === "margin" ? next.netClp * (1 - (next.marginPercent ?? 30) / 100) : next.quantity * (next.unitCostClp || 0)) };
     });
     setDraft({ ...draft, lines, amountClp: lines.reduce((sum, l) => sum + l.costClp, 0) });
+  }
+  function changeMethod(index: number, method: string) {
+    if (method === "excluded_shipping") changeLine(index, { method, unitCostClp: null, sku: null, marginPercent: null });
+    else if (method === "current_catalog") changeLine(index, { method, unitCostClp: 0, sku: "", marginPercent: null });
+    else changeLine(index, { method: "margin", unitCostClp: null, sku: null, marginPercent: 30 });
   }
   async function review(rows: ManagementCostInput[]) {
     if (submitting.current) return;
@@ -96,11 +103,17 @@ export function ManagementCostsView({ data, refresh }: { data: AccountingBootstr
     {editing && permitted && !preview && <form onSubmit={e => { e.preventDefault(); if (draft) void review([draft]); }}>
       <fieldset disabled={busy}><div className="accounting-form-grid"><label className="wide">Documento<select aria-label="Documento" value={sourceId} onChange={e => void selectSource(e.target.value)} required><option value="">Seleccionar documento</option>{sources.map(s => <option key={s.id} value={s.id}>{s.document_type === "sales_credit_note" ? "NC" : "Venta"} {s.folio} · {s.issued_on} · {s.counterpart_name}</option>)}</select></label>
       {draft && <><label>Tratamiento<select value={draft.kind} onChange={e => setDraft({ ...draft, kind: e.target.value as ManagementCostInput["kind"] })}>{draft.kind === "estimate" ? <option value="estimate">Estimacion, no costo historico</option> : <><option value="price_only">Solo correccion de monto</option><option value="undelivered">Unidad nunca entregada</option></>}</select></label>
-        {draft.kind === "estimate" && <label>Naturaleza<select value={draft.scope} onChange={e => setDraft({ ...draft, scope: e.target.value as ManagementCostInput["scope"] })}><option value="goods">Mercaderia</option><option value="mixed">Mercaderia y servicios</option><option value="advance">Anticipo por revisar</option><option value="service">Servicio</option><option value="difference">Diferencia documental</option></select></label>}
+        {draft.kind === "estimate" && <label>Naturaleza<select disabled={draft.lines.some(line => line.method === "excluded_shipping")} value={draft.scope} onChange={e => setDraft({ ...draft, scope: e.target.value as ManagementCostInput["scope"] })}><option value="goods">Mercaderia</option><option value="mixed">Mercaderia y servicios</option><option value="advance">Anticipo por revisar</option><option value="service">Servicio</option><option value="difference">Diferencia documental</option></select></label>}
         <label className="wide">Evidencia<textarea required minLength={30} maxLength={2000} rows={3} value={draft.evidence} onChange={e => setDraft({ ...draft, evidence: e.target.value })} /></label></>}
       </div>
-      {draft?.lines.map((line, i) => <div className="accounting-management-line" key={line.line}><strong>{line.line}. {line.description}</strong><span>{line.quantity} unidades · neto {money(line.netClp)}</span><label>Base<select value={line.method} onChange={e => changeLine(i, e.target.value === "margin" ? { method: "margin", marginPercent: 30, unitCostClp: null, sku: null } : { method: "current_catalog", marginPercent: null, unitCostClp: 0, sku: "" })}><option value="margin">Margen estimado</option><option value="current_catalog">Costo actual verificado</option></select></label>
-        {line.method === "margin" ? <label>Margen %<input type="number" min="0" max="99.99" step=".01" required value={line.marginPercent ?? ""} onChange={e => changeLine(i, { marginPercent: Number(e.target.value) })} /></label> : <><label>SKU<input required value={line.sku || ""} onChange={e => changeLine(i, { sku: e.target.value })} /></label><label>Costo unitario CLP<input type="number" min=".01" step=".01" required value={line.unitCostClp ?? ""} onChange={e => changeLine(i, { unitCostClp: Number(e.target.value) })} /></label></>}<span>Costo estimado {money(line.costClp)}</span></div>)}
+      {draft?.lines.map((line, i) => <div className="accounting-management-line" key={line.line}><strong>{line.line}. {line.description}</strong><span>{line.quantity} unidades · neto {money(line.netClp)}</span>
+        <label>Base<select value={line.method} onChange={e => changeMethod(i, e.target.value)}>
+          <option value="margin">Margen estimado</option>
+          {!isShippingLine(line.description) && <option value="current_catalog">Costo actual verificado</option>}
+          {draft.scope === "mixed" && draft.lines.length > 1 && isShippingLine(line.description)
+            && <option value="excluded_shipping">Excluir despacho</option>}
+        </select></label>
+        {line.method === "excluded_shipping" ? <span>Despacho fuera de la estimación</span> : line.method === "margin" ? <label>Margen %<input type="number" min="0" max="99.99" step=".01" required value={line.marginPercent ?? ""} onChange={e => changeLine(i, { marginPercent: Number(e.target.value) })} /></label> : <><label>SKU<input required value={line.sku || ""} onChange={e => changeLine(i, { sku: e.target.value })} /></label><label>Costo unitario CLP<input type="number" min=".01" step=".01" required value={line.unitCostClp ?? ""} onChange={e => changeLine(i, { unitCostClp: Number(e.target.value) })} /></label></>}{line.method !== "excluded_shipping" && <span>Costo estimado {money(line.costClp)}</span>}</div>)}
       <button type="submit" className="primary-button" disabled={!draft || busy}><FileCheck2 size={17} /> Revisar propuesta</button></fieldset>
     </form>}
     {preview && <section aria-label="Propuesta de costos revisada"><div className="accounting-panel-heading"><h3>{preview.rows.length} revisiones · {money(preview.totalEstimatedClp)} estimados</h3><button className="ghost-button" title="Cerrar propuesta" aria-label="Cerrar propuesta" disabled={busy} onClick={() => setPreview(null)}><X size={17} /></button></div>
@@ -117,6 +130,6 @@ function ReviewTable({ rows }: { rows: ManagementCostReview[] }) {
     <td data-label="Documento"><Link to={exactDocumentLink(row.sourceDocumentId, row.date)}>{row.kind === "estimate" ? "Venta" : "NC"} {row.folio}</Link><div>{row.date}</div><small>{row.counterpart}</small></td>
     <td data-label="Tratamiento">{kindLabel(row.kind)}<div>{({ advance: "Anticipo por revisar", difference: "Diferencia documental", service: "Servicio", goods: "Mercaderia", mixed: "Base mixta", note: "Hecho confirmado" })[row.scope]}</div></td>
     <td data-label="Costo de gestion">{row.kind === "estimate" ? money(row.amountClp) : "Sin ajuste contable"}</td>
-    <td data-label="Estado y evidencia"><strong>{stateLabel(row.state)}</strong><p>{row.detail}</p><details><summary>Evidencia · revision {row.revision}</summary><p>{row.evidence}</p>{row.lines.map(l => <p key={l.line}>{l.description} · {l.quantity} · {l.method === "current_catalog" ? `${l.sku} · costo actual ${money(l.unitCostClp)}` : `margen ${l.marginPercent}%`} · costo estimado {money(l.costClp)}</p>)}{row.reviewedAt && <small>{new Date(row.reviewedAt).toLocaleString("es-CL")}</small>}</details></td>
+    <td data-label="Estado y evidencia"><strong>{stateLabel(row.state)}</strong><p>{row.detail}</p>{row.lines.some(l => l.method === "excluded_shipping") && <p>Despacho fuera de la estimación.</p>}<details><summary>Evidencia · revision {row.revision}</summary><p>{row.evidence}</p>{row.lines.map(l => <p key={l.line}>{l.description} · {l.quantity} · {l.method === "excluded_shipping" ? "Despacho excluido" : l.method === "current_catalog" ? `${l.sku} · costo actual ${money(l.unitCostClp)}` : `margen ${l.marginPercent}%`}{l.method !== "excluded_shipping" && <> · costo estimado {money(l.costClp)}</>}</p>)}{row.reviewedAt && <small>{new Date(row.reviewedAt).toLocaleString("es-CL")}</small>}</details></td>
   </tr>)}</tbody></table>{!rows.length && <p>Sin revisiones para esta seleccion.</p>}</div>;
 }

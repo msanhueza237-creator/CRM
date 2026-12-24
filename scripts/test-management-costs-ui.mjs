@@ -33,10 +33,21 @@ try{
    if(u.pathname.endsWith('/bootstrap'))body=data;
    if(u.pathname.endsWith('/whatsapp-inbox'))body={conversations:[],summary:{conversations:0,unreadMessages:0,unreadConversations:0,newContacts:0},hasMore:false};
    if(u.pathname.endsWith('/management-cost-reviews')){
-    if(req.method()==='GET')body=u.searchParams.has('sourceId')?{draft}:{reviews:records};
+    if(req.method()==='GET')body=u.searchParams.has('sourceId')?{draft:{...draft,lines:[
+      {...draft.lines[0],netClp:95000,costClp:66500},
+      {...draft.lines[0],line:2,description:'envio',quantity:1,netClp:5000,costClp:3500},
+    ]}}:{reviews:records};
     else{
      const p=req.postDataJSON();const rows=p.rows.map(r=>({...r,id:'review',revision:1,reviewedAt:'2026-12-04T17:00:00Z',counterpart:'Cliente de prueba',state:'active',detail:'Estimacion de gestion, no costo historico.'}));
-     if(p.preview){previews++;body={preview:{rows,totalEstimatedClp:rows.reduce((s,r)=>s+r.amountClp,0),reviewKey:'verified'}};}
+     if(p.preview){
+      if(previews===0){
+       assert.equal(p.rows[0].amountClp,41560);
+       assert.equal(p.rows[0].lines[1].method,'excluded_shipping');
+       assert.equal(p.rows[0].lines[1].marginPercent,null);
+       assert.equal(p.rows[0].lines[1].costClp,0);
+      }
+      previews++;body={preview:{rows,totalEstimatedClp:rows.reduce((s,r)=>s+r.amountClp,0),reviewKey:'verified'}};
+     }
      else{assert.equal(p.confirmed,true);assert.equal(p.reviewKey,'verified');saves++;records=rows;body={saved:rows.length,ids:['review'],journalEntriesCreated:0,inventoryMovementsCreated:0,paymentsCreated:0};}
     }
    }
@@ -49,11 +60,22 @@ try{
   catch(error){console.error({url:page.url(),errors,body:await page.locator('body').innerText()});throw error;}
   await root.getByRole('button',{name:/Nueva revision/}).click({timeout:10000});
   await root.getByLabel('Documento',{exact:true}).selectOption(draft.sourceDocumentId);
+  const lines=root.locator('.accounting-management-line');
+  await lines.nth(1).waitFor();
+  assert.equal(await lines.first().locator('option[value=excluded_shipping]').count(),0);
+  await lines.first().locator('select').selectOption('current_catalog');
+  await lines.first().getByLabel('SKU').fill('ITEM');
+  await lines.first().getByLabel('Costo unitario CLP').fill('20780');
+  await lines.nth(1).locator('select').selectOption('excluded_shipping');
+  assert.match(await lines.nth(1).innerText(),/Despacho fuera/);
   await root.getByLabel('Evidencia',{exact:true}).fill('Evidencia sintetica de prueba con aprobacion expresa de margen 30%.');
   await root.getByRole('button',{name:'Revisar propuesta'}).click();
   const save=root.getByRole('button',{name:'Guardar revisiones'});await save.waitFor();assert.equal(await save.isDisabled(),true);assert.equal(saves,0);
-  assert.match(await root.innerText(),/70\.000/);await root.locator('.accounting-report-confirmation input').check();await save.click();
+  assert.match(await root.innerText(),/41\.560/);
+  assert.match(await root.innerText(),/Despacho fuera/);
+  await root.locator('.accounting-report-confirmation input').check();await save.click();
   await root.getByRole('heading',{name:'Revisiones guardadas · 1'}).waitFor();assert.equal(saves,1);assert.equal(previews,1);
+  assert.match(await root.innerText(),/Despacho fuera/);
   await root.getByLabel('Importar propuesta de costos').setInputFiles({name:'fixture.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify({format:'climactiva_management_cost_reviews_v1',rows:[{...draft,evidence:'Propuesta sintetica de prueba de carga, sin datos reales.'}]}))});
   await save.waitFor();assert.equal(await save.isDisabled(),true);assert.equal(saves,1);
   await root.getByRole('button',{name:'Cerrar propuesta'}).click();

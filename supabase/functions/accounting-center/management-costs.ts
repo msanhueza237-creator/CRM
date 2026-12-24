@@ -1,5 +1,6 @@
 import { factoHeader, isPostableFactoDocument, isRejectedFactoDocument } from "./facto-document-policy.ts";
 import { creditNoteCostReview, type CreditNoteCostReview } from "./credit-note-costs.ts";
+import { isShippingLine } from "../_shared/management-cost-contract.ts";
 import type { ManagementCostInput, ManagementCostReview, ManagementCostScenario } from "../_shared/management-cost-contract.ts";
 
 type Row = Record<string, unknown>;
@@ -70,16 +71,22 @@ export function validateManagementInput(value: unknown, source: Row, noteReview?
   const nominalTotal = nominal.reduce((sum, n) => sum + n, 0);
   if (nominal.some(n => !Number.isFinite(n) || n < 0) || nominalTotal <= 0) throw new Error("No se puede distribuir el neto entre las lineas originales.");
   let allocated = 0;
-  const lines = details.map((d, i) => {
+  const lines = details.map((d, i): ManagementCostInput["lines"][number] => {
     const p = proposed[i], quantity = Number(d.quantity);
     const netClp = i === details.length - 1 ? net - allocated : Math.round(net * nominal[i] / nominalTotal);
     allocated += netClp;
     if (p.line !== i + 1 || p.description !== d.line_description || p.quantity !== quantity || p.netClp !== netClp || quantity <= 0 || netClp < 0)
       throw new Error("Una linea difiere de la cantidad, descripcion o neto sin IVA original.");
     let costClp: number;
-    if (p.method === "current_catalog") {
+    if (p.method === "excluded_shipping") {
+      if (v.scope !== "mixed" || !isShippingLine(text(d.line_description))
+        || p.sku !== null || p.unitCostClp !== null || p.marginPercent !== null)
+        throw new Error("Solo se puede excluir el despacho identificado en un documento mixto.");
+      // Zero contribution to this goods estimate, not an assertion about freight cost.
+      costClp = 0;
+    } else if (p.method === "current_catalog") {
       if (typeof p.unitCostClp !== "number" || !Number.isFinite(p.unitCostClp) || p.unitCostClp <= 0 || !text(p.sku).trim() || text(p.sku).length > 100
-        || /env[ií]o|adelanto|anticipo|diferencia/i.test(text(d.line_description)) || p.marginPercent !== null)
+        || isShippingLine(text(d.line_description)) || /env[ií]o|adelanto|anticipo|diferencia/i.test(text(d.line_description)) || p.marginPercent !== null)
         throw new Error("El costo actual requiere SKU, costo positivo y evidencia CLP; no se aplica a anticipos o servicios.");
       costClp = Math.round(quantity * p.unitCostClp);
     } else if (p.method === "margin") {
@@ -88,9 +95,11 @@ export function validateManagementInput(value: unknown, source: Row, noteReview?
       costClp = Math.round(netClp * (1 - p.marginPercent / 100));
     } else throw new Error("Metodo de estimacion desconocido.");
     if (!Number.isSafeInteger(costClp) || costClp < 0 || p.costClp !== costClp) throw new Error("El costo de linea no coincide con su metodo de calculo.");
-    return { line: i + 1, description: text(d.line_description), quantity, netClp, method: p.method as "margin" | "current_catalog",
+    return { line: i + 1, description: text(d.line_description), quantity, netClp, method: p.method,
       unitCostClp: p.unitCostClp as number | null, marginPercent: p.marginPercent as number | null, costClp, sku: p.sku as string | null };
   });
+  if (lines.some(l => l.method === "excluded_shipping") && !lines.some(l => l.method === "current_catalog" && l.costClp > 0))
+    throw new Error("Para excluir el despacho se requiere mercaderia con costo de catalogo verificado.");
   const amountClp = lines.reduce((sum, l) => sum + l.costClp, 0);
   if (amountClp <= 0 || !Number.isSafeInteger(amountClp) || v.amountClp !== amountClp) throw new Error("El total estimado no coincide con sus lineas.");
   return { ...base, kind: "estimate", scope: v.scope as ManagementCostInput["scope"], amountClp, lines };

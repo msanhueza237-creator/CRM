@@ -1,7 +1,10 @@
 export type ManagementCostKind = "estimate" | "price_only" | "undelivered";
+export function isShippingLine(description: string) {
+  return /^(?:(?:gastos?|costo|servicio) de )?(?:env[i\u00ed]o|despacho)$/i.test(description.trim().replace(/\s+/g, " "));
+}
 export interface ManagementCostLine {
   line: number; description: string; quantity: number; netClp: number;
-  method: "current_catalog" | "margin"; unitCostClp: number | null;
+  method: "current_catalog" | "margin" | "excluded_shipping"; unitCostClp: number | null;
   marginPercent: number | null; costClp: number; sku: string | null;
 }
 export interface ManagementCostInput {

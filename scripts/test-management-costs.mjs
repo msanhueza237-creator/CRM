@@ -18,6 +18,41 @@ const note = { ...invoice, id: noteId, folio: '86', external_id: '901', issued_o
   raw_payload: { header: { taxbureau_validation_status: 3, references: [{ reference_number: 1001, reference_date: '2026-01-02', reference_type: 3, document_type_taxbureau: 33, document_id: 900 }] } } };
 const evidence = 'Confirmacion documentada de gestion; no representa un costo historico.';
 const input = { ...policy.managementDraft(invoice), evidence };
+test('a mixed estimate can leave actual freight unknown without dropping its source line', () => {
+  const mixed = structuredClone(invoice);
+  mixed.raw_payload.header.details = [
+    { line_description: 'Rejilla', quantity: 1, unit_price: 95000 },
+    { line_description: 'Gastos de envío', quantity: 1, unit_price: 5000 },
+  ];
+  const proposal = { ...policy.managementDraft(mixed), evidence, amountClp: 41560 };
+  Object.assign(proposal.lines[0], { method: 'current_catalog', sku: 'FIXTURE', unitCostClp: 41560, costClp: 41560, marginPercent: null });
+  Object.assign(proposal.lines[1], { method: 'excluded_shipping', costClp: 0, marginPercent: null });
+  const saved = policy.validateManagementInput(proposal, mixed);
+  assert.deepEqual(saved, proposal);
+  assert.equal(saved.lines[1].netClp, 5000);
+  const read = policy.managementReadModel([record(saved, mixed)], [mixed], [], accounts);
+  assert.equal(policy.managementScenario(read, '2026-01-01', '2026-12-31', {grossProfit:100000,operatingProfit:80000}).amountClp,41560);
+  for (const description of ['envio', 'Despacho', 'GASTOS DE ENVÍO', 'Costo de despacho']) {
+    const source = structuredClone(mixed), p = structuredClone(proposal);
+    source.raw_payload.header.details[1].line_description = p.lines[1].description = description;
+    assert.equal(policy.validateManagementInput(p,source).amountClp,41560);
+  }
+  for (const change of [{costClp:1},{marginPercent:30},{sku:'X'},{unitCostClp:1},{quantity:2},{netClp:0},{description:'Producto'}]) {
+    const p = structuredClone(proposal);
+    Object.assign(p.lines[1],change);
+    assert.throws(()=>policy.validateManagementInput(p,mixed));
+  }
+  for (const name of ['Rejilla','Producto con envio','Despacho de herramientas']) {
+    const source = structuredClone(mixed), p = structuredClone(proposal);
+    source.raw_payload.header.details[1].line_description = p.lines[1].description = name;
+    assert.throws(()=>policy.validateManagementInput(p,source),/despacho/);
+  }
+  assert.throws(()=>policy.validateManagementInput({...proposal,scope:'goods'},mixed),/despacho/);
+  assert.throws(()=>policy.validateManagementInput({...proposal,lines:proposal.lines.slice(0,1)},mixed),/todas/);
+  const noCatalog = policy.managementDraft(mixed);
+  noCatalog.lines[1] = proposal.lines[1];
+  assert.throws(()=>policy.validateManagementInput({...noCatalog,evidence,amountClp:noCatalog.lines[0].costClp},mixed),/catalogo/);
+});
 const accounts = ['cost_of_sales','inventory','net_sales'].map((classification, i) => ({ id: `55555555-5555-4555-8555-55555555555${i}`, classification }));
 const notes = () => creditNoteCostReview([invoice,note], [], accounts, '2026-12-04');
 const prepare = (payload = input, source = invoice, revision = 0) => ({ payload, sourceSnapshot: policy.managementSourceSnapshot(source),
