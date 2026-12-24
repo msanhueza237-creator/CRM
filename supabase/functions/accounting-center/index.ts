@@ -8,7 +8,7 @@ import { compareReleaseHistory, chileDay } from "./mercado-pago-release.ts";
 import { MP_RELEASE_PROFILE, planReleaseImport, buildReleaseTransactions, verifyReleaseTransactions, type ReleaseImportContext } from "./mercado-pago-import.ts";
 import type { MercadoPagoReleaseReview, MercadoPagoImportResult } from "../_shared/mercado-pago-contract.ts";
 import { boundedFactoFetch, startFactoSyncRuntime } from "./facto-sync-runtime.ts";
-import { buildCheckPortfolio } from "./check-portfolio.ts";
+import { buildCheckPortfolio, verifiedCheckSupplement } from "./check-portfolio.ts";
 import { factoCheckStatusSummary, isFactoDispatchGuide, parseFactoExcelWorkbook, type FactoExcelPreview } from "./facto-excel-parsers.ts";
 import { verifyGenericUnpaidSources, assertUnpaidRowsMatch, verifiedUnpaidFormat } from "./facto-unpaid-verification.ts";
 import { reportedPurchaseSources } from "./facto-reported-purchase.ts";
@@ -2790,7 +2790,8 @@ async function consolidateFactoCheckRows(
     if (!key) continue;
     grouped.set(key, [...(grouped.get(key) || []), row]);
   }
-  const existingChecks = await selectAllRows(rest, `accounting_checks?select=*,receipts:accounting_receivable_allocations(id)&entity_id=eq.${entityId}`);
+  const existingChecks = await selectAllRows(rest, `accounting_checks?select=*,receipts:accounting_receivable_allocations(id,receivable_id,status,amount_clp,entry:accounting_journal_entries(status))&entity_id=eq.${entityId}`);
+  const supplements = new Map<string, JsonRecord>();
   // Validate the whole workbook before changing a cheque, including retry/stale-report conflicts.
   const matchedChecks = new Map<string, JsonRecord | undefined>();
   const usedCheckIds = new Set<string>();
@@ -2802,13 +2803,25 @@ async function consolidateFactoCheckRows(
     reportedIdentities.add(identity);
     const check = findExistingFactoCheck(existingChecks, data);
     const amount = rows.reduce((sum, row) => sum + numeric(asObject(row.normalized_data).amount_clp), 0);
+    if (check && asObject(check.metadata).verified_split) {
+      const extra = verifiedCheckSupplement(check, data);
+      const receipts = Array.isArray(check.receipts) ? check.receipts.map(asObject) : [];
+      const allocations = asObject(check.metadata).allocations;
+      if (!extra || rows.length !== 1 || check.status !== "portfolio" || check.bank_evidence_status !== "pending"
+        || check.source_business_key !== key || !Array.isArray(allocations) || receipts.length !== 2
+        || allocations.map(asObject).some(a => !receipts.some(r => r.status === "confirmed" && asObject(r.entry).status === "posted"
+          && r.receivable_id === a.receivable_id && numeric(r.amount_clp) === numeric(a.amount_clp))
+          || receivableBySource.get(String(a.source_document_id))?.id !== a.receivable_id))
+        throw new HttpError(409, `La distribución verificada del cheque ${check.check_number} requiere revisión. No se modificó la cartera.`);
+      supplements.set(key, extra);
+    }
     if (check && Array.isArray(check.receipts) && check.receipts.length) {
       if (asObject(check.metadata).legacy_reconciliation) {
         if (check.source_status !== data.source_status || check.facto_collected_on !== dateValue(data.due_on))
           throw new HttpError(409, "El estado o la fecha difieren de la conciliación histórica. Revisa el cheque antes de importar.");
       }
       const allocations = asObject(check.metadata).allocations;
-      const previous = Array.isArray(allocations) ? allocations.map(asObject) : [];
+      const previous = Array.isArray(allocations) ? allocations.map(asObject).filter(a => a !== supplements.get(key)) : [];
       const changed = previous.length !== rows.length || rows.some((row) => {
         const item = asObject(row.normalized_data);
         const source = findFactoSourceDocument(sourceDocuments, { direction: "sale", document_type: "sales_invoice",
@@ -2821,7 +2834,7 @@ async function consolidateFactoCheckRows(
         previous.splice(prior, 1);
         return false;
       });
-      if (changed || amount !== numeric(check.amount_clp))
+      if (changed || amount + numeric(supplements.get(key)?.amount_clp) !== numeric(check.amount_clp))
         throw new HttpError(409, `El cheque ${check.check_number} ya tiene una aplicación contable. Revisa el importe y las facturas antes de actualizarlo.`);
     }
     if (check && usedCheckIds.has(String(check.id))) throw new HttpError(409, `El cheque ${data.check_number} aparece con identidades o fechas contradictorias.`);
@@ -2845,7 +2858,7 @@ async function consolidateFactoCheckRows(
     const firstRow = rows[0];
     const firstData = asObject(firstRow.normalized_data);
     const sourceRowIds = rows.map((row) => String(row.id));
-    const allocations = rows.map((row) => {
+    const allocations: JsonRecord[] = rows.map((row) => {
       const data = asObject(row.normalized_data);
       const source = findFactoSourceDocument(sourceDocuments, {
         direction: "sale",
@@ -2866,6 +2879,8 @@ async function consolidateFactoCheckRows(
         amount_clp: Math.round(numeric(data.amount_clp) * 10000) / 10000,
       };
     });
+    const extra = supplements.get(sourceBusinessKey);
+    if (extra) allocations.push(extra);
     const amountClp = allocations.reduce((sum, allocation) => sum + numeric(allocation.amount_clp), 0);
     if (amountClp <= 0) continue;
     const receivedOn = dateValue(firstData.received_on) || dateValue(firstData.due_on);

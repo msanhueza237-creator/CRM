@@ -3,6 +3,29 @@ type Row = Record<string, unknown>;
 const object = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 const ids = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
 
+// Only an existing, verified second allocation can explain a partial Facto amount.
+// Never infer a split from matching amounts, nor take one from the uploaded file.
+export function verifiedCheckSupplement(check: Row, data: Row) {
+  const metadata = object(check.metadata);
+  const split = object(metadata.verified_split);
+  const parts = Array.isArray(metadata.allocations) ? metadata.allocations.map(object) : [];
+  const base = parts.find(p => p.receivable_id === split.base_receivable);
+  const extra = parts.find(p => p.receivable_id === split.added_receivable);
+  const reported = Number(data.amount_clp), added = Number(split.added_amount);
+  if (split.origin !== "authorized_split" || !split.review || !check.id || split.check_id !== check.id
+    || split.number !== check.check_number || data.check_number !== check.check_number
+    || parts.length !== 2 || !base || !extra || !base.receivable_id || !extra.receivable_id || base === extra
+    || base.receivable_id !== check.receivable_id || extra.origin !== "authorized_split"
+    || !data.customer_tax_id || data.customer_tax_id !== metadata.customer_tax_id
+    || parts.some(p => p.customer_tax_id !== data.customer_tax_id)
+    || data.source_document_number !== base.source_document_number || data.received_on !== check.received_on
+    || data.source_status !== "Activo" || check.source_status !== "Activo" || data.due_on || check.facto_collected_on
+    || !Number.isSafeInteger(added) || added <= 0 || !Number.isSafeInteger(reported) || reported <= 0
+    || Number(split.facto_amount) !== reported || Number(base.amount_clp) !== reported || Number(extra.amount_clp) !== added
+    || Number(split.confirmed_amount) !== reported + added || Number(check.amount_clp) !== reported + added) return null;
+  return extra;
+}
+
 // A confirmed workbook is a reporting scope, not permission to close absent cheques.
 export function buildCheckPortfolio(batch: Row | null, importRows: Row[], checks: Row[]) {
   const base = {
@@ -39,7 +62,9 @@ export function buildCheckPortfolio(batch: Row | null, importRows: Row[], checks
       amount += Number(data.amount_clp);
       covered.add(id);
     }
-    if (amount !== Number(check.amount_clp)) return invalid("El monto de un cheque difiere del informe aplicado.");
+    if (amount !== Number(check.amount_clp) && (sourceIds.length !== 1
+      || !verifiedCheckSupplement(check, object(rows.get(sourceIds[0])?.normalized_data))))
+      return invalid("El monto de un cheque difiere del informe aplicado.");
   }
   if (covered.size !== rows.size) return invalid("Faltan cheques del informe aplicado en el CRM.");
   const portfolio = included.filter(check => check.status === "portfolio");

@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 import * as XLSX from 'xlsx';
 import { bankMoney, bankIsoDate } from '../supabase/functions/accounting-center/bank-normalizers.ts';
+import { verifiedCheckSupplement, buildCheckPortfolio } from '../supabase/functions/accounting-center/check-portfolio.ts';
 import { verifiedUnpaidFormat, assertUnpaidRowsMatch } from '../supabase/functions/accounting-center/facto-unpaid-verification.ts';
 
 function functions(source, context, names) {
@@ -90,6 +91,7 @@ const checks = [];
 const writes = [];
 let concurrentUpdate = false;
 const context = {
+  verifiedCheckSupplement,
   ...helpers, HttpError, asObject: x => x || {}, numeric: x => Number(x || 0),
   expectedBankAccount: async () => ({ id: 'bank' }),
   selectAllRows: async () => checks,
@@ -232,6 +234,37 @@ const completeContext = { ...confirmContext, requestIdToUuid: x => x, consolidat
 const completeHandler = functions(source, completeContext, ['confirmFactoExcel']);
 const validatedSources = rows.map((row,i) => ({id:`invoice-${i}`,source_type:'FACTO',folio:row.normalized_data.source_document_number,
   document_type:'sales_invoice',counterpart_tax_id:row.normalized_data.customer_tax_id}));
+{
+  const saved = structuredClone(checks);
+  const open = rows.map((r, i) => ({ id: 'ar-' + i, source_document_id: validatedSources[i].id }));
+  const active = rows.map(r => ({ ...r, normalized_data: { ...r.normalized_data, kind: 'check', due_on: '' } }));
+  const update = data => consolidateFactoCheckRows({}, 'entity', 'split', data, validatedSources, open, '2026-10-01T12:00:00Z');
+  checks.length = 0;
+  await update(active);
+  const check = checks[0], meta = check.metadata;
+  meta.allocations[1].origin = 'authorized_split';
+  meta.verified_split = { check_id: check.id, number: check.check_number, origin: 'authorized_split', review: 'accepted',
+    facto_amount: 60000, added_amount: 40000, confirmed_amount: 100000, base_receivable: open[0].id, added_receivable: open[1].id };
+  check.receipts = meta.allocations.map(a => ({ receivable_id: a.receivable_id, amount_clp: a.amount_clp, status: 'confirmed', entry: { status: 'posted' } }));
+  const reported = [active[0]];
+  await update(reported);
+  await update(reported);
+  assert.equal(check.amount_clp, 100000);
+  assert.equal(check.metadata.allocations.length, 2);
+  assert.equal(checks.length, 1);
+  const snapshot = () => buildCheckPortfolio({ id: 'split', status: 'imported', error_count: 0, row_count: 1 },
+    [{ ...reported[0], status: 'imported' }], checks);
+  assert.equal(snapshot().amountClp, 100000);
+  const before = writes.length;
+  await assert.rejects(update(active), /requiere revisión/);
+  await assert.rejects(update([{ ...active[0], normalized_data: { ...active[0].normalized_data, amount_clp: 59999 } }]), /requiere revisión/);
+  check.receipts[1].entry.status = 'reversed';
+  await assert.rejects(update(reported), /requiere revisión/);
+  check.metadata.verified_split.added_amount++;
+  assert.equal(snapshot().verified, false);
+  assert.equal(writes.length, before);
+  checks.splice(0, checks.length, ...saved);
+}
 const linkedWithoutDebt = await consolidateFactoCheckRows({},'entity','batch5',changed,validatedSources,[],'2026-09-14T16:00:00Z');
 assert.equal(linkedWithoutDebt.linkedAllocations,2);
 assert.equal(linkedWithoutDebt.unmatchedAllocations,0);

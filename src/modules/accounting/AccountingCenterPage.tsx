@@ -85,6 +85,7 @@ import type {
   AccountingAccount,
   AccountingBankTransaction,
   AccountingBootstrap,
+  AccountingCheck,
   AccountingDashboardMonth,
   AccountingFactoSyncResult,
   AccountingFactoReceivablesSyncDetail,
@@ -1432,6 +1433,8 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
   const selected = scope === "report" ? reportedChecks(data) : data.checks;
   const filtered = selected.filter((row) => (!query || normalize(`${row.customer_name} ${row.bank_name} ${row.check_number} ${checkInvoiceNumbers(row)}`).includes(normalize(query))) && (!from || checkInstrumentDate(row) >= from) && (!to || checkInstrumentDate(row) <= to) && (status === "all" || row.status === status));
   const total = filtered.filter(row => row.status === "portfolio").reduce((sum, row) => sum + number(row.amount_clp), 0);
+  const supplement = (row: AccountingCheck) => number((row.metadata?.verified_split as { added_amount?: number } | undefined)?.added_amount || 0);
+  const additional = filtered.filter(row => row.status === "portfolio").reduce((sum, row) => sum + supplement(row), 0);
   return <div className="accounting-view-stack">
     <div className="accounting-source-actions">
       <GroupedCheckDeposit data={data} busy={busy} runAction={runAction} />
@@ -1444,6 +1447,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <div className="accounting-source-actions"><strong>{scope === "report" && report?.issue ? "Por revisar" : scope === "records" && report?.batchId ? "Historial sin consolidar" : clp(total)}</strong><button className="primary-button" type="button" onClick={() => setShowForm(true)}><Plus size={17} /> Registrar cheque</button></div>
       </div>
       {report?.issue ? <p role="alert" className="accounting-inline-warning">{report.issue}</p> : null}
+      {scope === "report" && report?.verified && additional > 0 && <p className="accounting-table-note">Facto: {clp(total - additional)} · Otras facturas ya imputadas: {clp(additional)} · Valor físico en cartera: {clp(total)}</p>}
       <div className="accounting-filter-grid">
         <label>Origen<select value={scope} onChange={event => setScope(event.target.value)}><option value="report">Último informe confirmado Facto</option><option value="records">Todos los registros CRM</option></select></label>
         <SearchField value={query} onChange={setQuery} placeholder="Cliente, banco, cheque o factura" />
@@ -1458,7 +1462,7 @@ function ChecksView({ data, busy, runAction }: ActionViewProps) {
         <td data-label="Factura">{checkInvoiceNumbers(row) || "Sin vincular"}</td>
         <td data-label="Fecha cheque">{date(checkInstrumentDate(row))}</td>
         <td data-label="Cobro Facto">{row.import_batch_id ? date(row.due_on) : "—"}</td>
-        <td data-label="Monto">{clp(row.amount_clp)}</td>
+        <td data-label="Monto">{clp(row.amount_clp)}{supplement(row) > 0 && <small>Facto {clp(number(row.amount_clp) - supplement(row))} · Adicional {clp(supplement(row))}</small>}</td>
         <td data-label="Estado"><Status value={row.status === "replaced" && row.metadata?.represented_by ? "Respaldo vinculado" : row.source_status ? `${humanize(row.status)} · Facto ${row.source_status}` : humanize(row.status)} tone={row.status === "collected" ? "success" : row.status === "protested" ? "danger" : "review"} /></td>
         <td data-label="Contabilidad"><CheckPosting check={row} data={data} busy={busy} runAction={runAction} /></td>
       </tr>)}</Table> : <Empty icon={FileCheck2} text="No hay cheques que coincidan con los filtros." />}
