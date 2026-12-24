@@ -27,6 +27,46 @@ const run = (patch = {}) => previewFactoCostReturn(patch.input || input, patch.d
 const goods = { line_description: 'Producto de prueba', quantity: '5', unit_price: '200000' };
 const detailedInvoice = { ...invoice, raw_payload: { ...invoice.raw_payload, details: [goods] } };
 const detailedNote = { ...note, raw_payload: { ...note.raw_payload, details: [{ ...goods, quantity: '1' }] } };
+
+test('reinvoicing reverses only the cancelled invoice, validates the retained stock and keeps the replacement cost', () => {
+  const credit = { ...detailedInvoice, id: note.id, folio: note.folio, external_id: note.external_id, document_type: note.document_type,
+    issued_on: note.issued_on, raw_payload: { details: [goods], header: { taxbureau_validation_status: 3,
+      references: [{ ...note.raw_payload.header.references[0], reference_type: 1 }] } } };
+  const next = { ...detailedInvoice, id: 'next', folio: '1002', external_id: '902', issued_on: note.issued_on,
+    raw_payload: { ...detailedInvoice.raw_payload, details: [{ ...goods, quantity: '3' }] } };
+  const docs = [detailedInvoice, credit, next];
+  const ledger = docs.flatMap(d => {
+    const entry = { ...originalEntry, id: 'sales-' + d.id, entry_date: d.issued_on, source_document_id: d.id };
+    return [['net_sales', -1000000], ['receivables', 1190000], ['vat_debit', -190000]].map(([classification, n]) => {
+      const signed = n * (d === credit ? -1 : 1);
+      return { id: entry.id + classification, account_id: classification, accounting_journal_entries: entry,
+        debit_clp: Math.max(signed, 0), credit_clp: Math.max(-signed, 0) };
+    });
+  });
+  const costs = lines.map(l => ({ ...l, id: l.id + '-new', debit_clp: l.debit_clp * .6, credit_clp: l.credit_clp * .6,
+    accounting_journal_entries: { ...originalEntry, id: 'new-cost', source_document_id: next.id, entry_date: next.issued_on } }));
+  const all = [...lines, ...costs, ...ledger];
+  const check = (patch = {}, documents = docs, rows = all) => run({ documents, lines: rows,
+    accounts: [...accounts, ...['receivables', 'vat_debit'].map(id => ({ id, classification: id, entity_id: 'entity' }))],
+    input: { ...input, kind: 'reinvoiced', amountClp: 700000, replacementFolio: '1002', singleDeliveryConfirmed: true,
+      historicalAllocationConfirmed: true, saleableReturnConfirmed: false, ...patch } });
+  const preview = check();
+  assert.deepEqual(preview.replacement, { id: 'next', folio: '1002', delivered: 3, retained: 2, costClp: 420000 });
+  assert.equal(preview.remainingCost, 0);
+  for (const patch of [{ amountClp: 280000 }, { replacementFolio: '1001' }, { singleDeliveryConfirmed: false },
+    { saleableReturnConfirmed: true }, { historicalAllocationConfirmed: false }]) assert.throws(() => check(patch));
+  for (const patch of [{ counterpart_tax_id: 'other' }, { issued_on: invoice.issued_on }, { currency: 'USD' },
+    { raw_payload: { ...next.raw_payload, details: [{ ...goods, quantity: 6 }] } }])
+    assert.throws(() => check({}, [detailedInvoice, credit, { ...next, ...patch }]));
+  assert.throws(() => check({}, [...docs, note]));
+  assert.throws(() => check({}, docs, [...lines, ...ledger]));
+  assert.throws(() => check({}, docs, all.slice(0, -1)));
+  assert.throws(() => check({}, docs, [...all, ...costs]));
+  assert.notEqual(check({}, docs, all.map(l => ({ ...l, id: l.id + 'changed' }))).reviewKey, preview.reviewKey);
+  const full = check({}, [detailedInvoice, credit, { ...next, raw_payload: detailedInvoice.raw_payload }],
+    [...lines, ...costs.map((l, i) => ({ ...l, debit_clp: lines[i].debit_clp, credit_clp: lines[i].credit_clp })), ...ledger]);
+  assert.equal(full.replacement.retained, 0);
+});
 const notDeliveredRecord = { id: 'review', entity_id: 'entity', source_document_id: 'note', related_source_id: 'invoice', revision: 1,
   source_snapshot: managementSourceSnapshot(detailedNote), related_snapshot: managementSourceSnapshot(detailedInvoice),
   payload: { sourceDocumentId: 'note', kind: 'undelivered', amountClp: null, lines: [], scope: 'note' } };

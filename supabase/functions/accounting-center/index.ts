@@ -4303,15 +4303,18 @@ async function postFactoCostEntry(
     if (priorMovements.length) throw new HttpError(409, "Hay costo, borrador o reversa en la factura o sus notas. Requiere conciliacion conjunta, sin duplicar registros.");
   }
   const undelivered = reviewedReturn?.kind === "undelivered";
-  const adjustmentMetadata = undelivered ? { policy: "verified_historical_undelivered_adjustment", physical_stock_movement: false, ...reviewedReturn.unitEvidence } : {};
+  const replacement = reviewedReturn?.replacement;
+  const adjustmentMetadata = replacement
+    ? { policy: "verified_reinvoice", physical_stock_movement: false, replacement, original_invoice_id: reviewedReturn.invoiceId }
+    : undelivered ? { policy: "verified_historical_undelivered_adjustment", physical_stock_movement: false, ...reviewedReturn.unitEvidence } : {};
   const lines = creditNote
     ? [
       {
-        ...postingLine(accountByClassification, "inventory", amountClp, 0, undelivered ? "Correccion contable de inventario por mercaderia no entregada" : "Reverso de inventario por nota de crédito Facto"),
+        ...postingLine(accountByClassification, "inventory", amountClp, 0, replacement ? "Correccion de inventario contable por refacturacion" : undelivered ? "Correccion contable de inventario por mercaderia no entregada" : "Reverso de inventario por nota de crédito Facto"),
         metadata: { facto_account_code: "1201", evidence, ...adjustmentMetadata },
       },
       {
-        ...postingLine(accountByClassification, "cost_of_sales", 0, amountClp, undelivered ? "Correccion de costo historico por no entrega, revisada en CRM" : "Reverso de costo de venta Facto"),
+        ...postingLine(accountByClassification, "cost_of_sales", 0, amountClp, replacement ? "Reversa de costo de factura anulada por refacturacion" : undelivered ? "Correccion de costo historico por no entrega, revisada en CRM" : "Reverso de costo de venta Facto"),
         metadata: { facto_account_code: "5101", evidence, ...adjustmentMetadata },
       },
     ]
@@ -4329,7 +4332,8 @@ async function postFactoCostEntry(
     entityId,
     periodId: periodForDate(reviewedReturn ? periods.filter(p => p.status === "open") : periods, issuedOn),
     date: issuedOn,
-    description: `${undelivered ? "Ajuste CRM por no entrega, NC" : creditNote ? "Reverso de costo Facto" : "Costo de venta Facto"} ${String(document.folio || document.external_id || "")}`.trim(),
+    description: replacement ? `Ajuste CRM por refacturacion NC ${reviewedReturn.folio}: F${reviewedReturn.invoiceFolio} a F${replacement.folio}`
+      : `${undelivered ? "Ajuste CRM por no entrega, NC" : creditNote ? "Reverso de costo Facto" : "Costo de venta Facto"} ${String(document.folio || document.external_id || "")}`.trim(),
     reference: String(document.folio || document.external_id || sourceDocumentId),
     sourceType: "FACTO",
     sourceDocumentId,
@@ -4353,7 +4357,7 @@ async function postFactoCostEntry(
   await insertRows(rest, "accounting_audit_events", [{
     entity_id: entityId,
     actor_id: profile.id,
-    action: undelivered ? "facto.undelivered_cost_adjusted" : "facto.cost_entry_imported",
+    action: replacement ? "facto.reinvoiced_cost_adjusted" : undelivered ? "facto.undelivered_cost_adjusted" : "facto.cost_entry_imported",
     entity_type: "journal_entry",
     entity_id_text: String(entry.id),
     correlation_id: requestIdToUuid(requestId),
@@ -4365,7 +4369,8 @@ async function postFactoCostEntry(
       evidence,
       ...(!creditNote ? { original_cost_only: true, related_credit_note_ids: relatedNoteIds } : {}),
       ...(reviewedReturn ? { invoice_id: reviewedReturn.invoiceId, original_cost: reviewedReturn.originalCost,
-        other_reversals: reviewedReturn.otherReversals, saleable_return_confirmed: !undelivered, adjustment_kind: reviewedReturn.kind,
+        other_reversals: reviewedReturn.otherReversals, saleable_return_confirmed: reviewedReturn.kind === "saleable_return", adjustment_kind: reviewedReturn.kind,
+        ...(replacement ? { replacement, single_delivery_confirmed: true, historical_allocation_confirmed: true, physical_stock_movement: false, refund_recorded: false } : {}),
         ...(undelivered ? { not_delivered_confirmed: true, historical_allocation_confirmed: true, unit_evidence: reviewedReturn.unitEvidence, physical_stock_movement: false, refund_recorded: false } : {}),
         review_key: reviewedReturn.reviewKey } : {}),
     },
