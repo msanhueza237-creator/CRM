@@ -151,6 +151,11 @@ export async function getPendingJournalEntries(entityId: string) {
   }
 }
 
+export function getStoreSalesReview(entityId: string, signal: AbortSignal) {
+  return accountingRequest<import("../../supabase/functions/_shared/store-sales-review").StoreSalesReview>(
+    `mercado-pago/store-sales?entityId=${encodeURIComponent(entityId)}`, { signal });
+}
+
 export function verifyMercadoPagoConnection(entityId: string, signal?: AbortSignal) {
   return accountingRequest<MercadoPagoConnection>(`mercado-pago/connection?entityId=${encodeURIComponent(entityId)}`, { signal });
 }

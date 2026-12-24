@@ -1,4 +1,5 @@
 import { buildFactoFreshness } from "./facto-freshness.ts";
+import { reviewStoreSales } from "./store-sales-review.ts";
 import { parseBankWorkbook } from "./bank-parsers.ts";
 import { checkMercadoPagoConnection, MercadoPagoConnectionError } from "./mercado-pago-connection.ts";
 import { releaseReportSession } from "./mercado-pago-reports.ts";
@@ -72,6 +73,36 @@ Deno.serve(async (request) => {
     const user = await authenticate(request, rest);
     const profile = await getProfile(rest, user.id);
     if (!profile?.active) throw new HttpError(403, "Tu usuario no está activo en el CRM.");
+
+    if (route === "mercado-pago/store-sales" && request.method === "GET") {
+      requirePermission(profile, "config");
+      const entityId = requiredUuid(new URL(request.url).searchParams.get("entityId"));
+      const store = Deno.env.get("TIENDANUBE_STORE_ID")?.trim() ?? "";
+      if (entityId !== Deno.env.get("MERCADOPAGO_ENTITY_ID")?.trim() || !/^\d+$/.test(store)) {
+        throw new HttpError(403, "Tienda no configurada para esta empresa.");
+      }
+      const [entity] = await selectRows(rest, `accounting_entities?select=tax_id&id=eq.${entityId}&active=eq.true&limit=1`);
+      if (!entity || !hasCustomerTaxId(entity.tax_id)) throw new HttpError(409, "Empresa contable no verificable.");
+      const connections = await selectRows(rest, "integration_connections?select=provider,last_success_at&provider=in.(facto,tiendanube)&enabled=eq.true&status=eq.connected");
+      const ordersAt = connections.find(c => c.provider === "tiendanube")?.last_success_at;
+      const factoAt = connections.find(c => c.provider === "facto")?.last_success_at;
+      if (!ordersAt || !factoAt) throw new HttpError(409, "Comprueba la sincronización de Tiendanube y Facto.");
+      try {
+        const today = accountingToday();
+        const orders = await selectAllRows(rest, "integration_records?select=number:payload->>number,paid:payload->>paid_at,created:payload->>created_at,gatewayId:payload->>gateway_id,payment:payload->>payment_status,status:payload->>status,cancelled:payload->>cancelled_at,shipping:payload->>shipping_status,rut:payload->>contact_identification,total:payload->>total,currency:payload->>currency"
+          + `&provider=eq.tiendanube&resource=eq.orders&payload->>store_id=eq.${store}&payload->>payment_status=eq.paid&order=id.asc`, 500);
+        const docs = await selectAllRows(rest, "accounting_source_documents?select=source_type,document_type,issued_on,folio,currency,total_clp,status,data_quality,counterpart_tax_id,issuer:raw_payload->>issuer_tax_id_code,issued:raw_payload->>received_issued_flag,approval:raw_payload->>taxbureau_validation_status,dte:raw_payload->>document_type_taxbureau,refs:raw_payload->references"
+          + `&entity_id=eq.${entityId}&source_type=eq.FACTO&document_type=in.(sales_invoice,sales_receipt,sales_exempt_invoice,sales_exempt_receipt,sales_credit_note)&order=id.asc`, 500);
+        const entries = await selectAllRows(rest, `accounting_journal_entries?select=reference,status,idempotency_key&entity_id=eq.${entityId}&status=eq.posted&reference=like.TN%20*&idempotency_key=like.bank-reconciliation:*&order=id.asc`, 500);
+        if (!orders.length || !docs.length) throw new Error("Fuentes incompletas");
+        const rows = reviewStoreSales(orders, docs, String(entity.tax_id), today, entries);
+        const response = json({ today, ordersAt, factoAt, rows }, 200, request);
+        response.headers.set("Cache-Control", "no-store");
+        return response;
+      } catch {
+        throw new HttpError(502, "No se pudo verificar el cruce completo de Tiendanube y Facto.");
+      }
+    }
 
     if (route === "mercado-pago/connection" && request.method === "GET") {
       requirePermission(profile, "config");
