@@ -13,6 +13,8 @@ import { MercadoPagoConnectionPanel } from "./MercadoPagoConnectionPanel";
 import { VerifiedFactoCost } from "./VerifiedFactoCost";
 import { FactoPostingReview } from "./FactoPostingReview";
 import { ReceivablesReview, receivablesNote } from "./ReceivablesReview";
+import { InvoiceOffset } from "./InvoiceOffset";
+import { useInvoiceOffsets } from "./useInvoiceOffsets";
 import { ForeignDocumentaryReview } from "./ForeignDocumentaryReview";
 import { ManagementCostsView, ManagementScenario } from "./ManagementCostsView";
 import { bankControlValue, parseBankControlNumber } from "./bankBalanceInput";
@@ -1331,6 +1333,7 @@ function ReconciliationView({ data, busy, runAction }: ActionViewProps) {
 }
 
 function ReceivablesView({ data, busy, runAction }: ActionViewProps) {
+  const offsets = useInvoiceOffsets(data);
   const [params] = useSearchParams();
   const [showExcel, setShowExcel] = useState(false);
   const factoReceivables = data.factoReceivables;
@@ -1372,7 +1375,7 @@ function ReceivablesView({ data, busy, runAction }: ActionViewProps) {
       const reported = row.reported_balance_clp !== null;
       const operational = operationalReceivableBalance(row);
       const statusLabel = !reported ? humanize(row.status) : operational <= 0.5 ? "Pagada en Facto" : number(row.reported_paid_amount_clp) > 0 ? "Pago parcial Facto" : "Pendiente en Facto";
-      return <tr key={row.id}><td data-label="Cliente"><strong>{row.customer_name}</strong><small>{row.customer_tax_id || ""}</small></td><td data-label="Documento">{row.document_number}</td><td data-label="Emisión">{date(row.issued_on)}</td><td data-label="Vencimiento">{date(row.due_on)}<small>{agingLabel(row.due_on)}</small></td><td data-label="Original">{clp(row.original_amount_clp)}</td><td data-label="Abonos Facto">{clp(reported ? row.reported_paid_amount_clp : row.paid_amount_clp)}<small>Banco conciliado: {clp(row.paid_amount_clp)}</small></td><td data-label="Saldo Facto"><strong>{clp(operational)}</strong><small>Banco pendiente: {clp(row.balance_clp)}</small></td><td data-label="Estado"><Status value={statusLabel} tone={reported && operational <= 0.5 ? "success" : agingBucket(row.due_on) === "current" ? "neutral" : "review"} /></td></tr>;
+      return <tr key={row.id}><td data-label="Cliente"><strong>{row.customer_name}</strong><small>{row.customer_tax_id || ""}</small></td><td data-label="Documento">{row.document_number}</td><td data-label="Emisión">{date(row.issued_on)}</td><td data-label="Vencimiento">{date(row.due_on)}<small>{agingLabel(row.due_on)}</small></td><td data-label="Original">{clp(row.original_amount_clp)}</td><td data-label="Abonos Facto">{clp(reported ? row.reported_paid_amount_clp : row.paid_amount_clp)}<small>Aplicado en CRM: {clp(row.paid_amount_clp)}</small></td><td data-label="Saldo Facto"><strong>{clp(operational)}</strong><small>Saldo CRM: {clp(row.balance_clp)}</small>{offsets.has(row.id) && <small>{offsets.get(row.id)}</small>}</td><td data-label="Estado"><Status value={statusLabel} tone={reported && operational <= 0.5 ? "success" : agingBucket(row.due_on) === "current" ? "neutral" : "review"} /></td></tr>;
     })}</Table> : <Empty icon={Search} text="No hay cuentas por cobrar que coincidan con los filtros." />}
   </section></div>;
 }
@@ -1382,6 +1385,7 @@ function operationalReceivableBalance(row: AccountingReceivable) {
 }
 
 function PayablesView({ data, busy, runAction }: ActionViewProps) {
+  const offsets = useInvoiceOffsets(data);
   const [params] = useSearchParams();
   const [showExcel, setShowExcel] = useState(false);
   const [query, setQuery] = useState("");
@@ -1414,7 +1418,7 @@ function PayablesView({ data, busy, runAction }: ActionViewProps) {
         const batch = row.reported_source_batch_id ? batches.get(row.reported_source_batch_id) : null;
         const evidence = batch?.storage_path ? batch : null;
         const state = balance <= 0.5 ? "Pagada" : number(row.reported_paid_amount_clp ?? row.paid_amount_clp) > 0 ? "Pago parcial" : "Pendiente";
-        return <tr key={row.id}><td data-label="Proveedor"><strong>{row.supplier_name}</strong><small>{row.supplier_tax_id || ""}</small></td><td data-label="Documento">{row.document_number}</td><td data-label="Emisión">{date(row.issued_on)}</td><td data-label="Vencimiento">{date(row.due_on)}<small>{agingLabel(row.due_on)}</small></td><td data-label="Original">{clp(row.original_amount_clp)}</td><td data-label="Abonos Facto">{reported ? clp(row.reported_paid_amount_clp) : "Sin dato Facto"}<small>Banco conciliado: {clp(row.paid_amount_clp)}</small></td><td data-label="Saldo operativo"><strong>{clp(balance)}</strong><small>Banco pendiente: {clp(row.balance_clp)}</small></td><td data-label="Estado y respaldo"><Status value={`${state}${reported ? " en Facto" : ""}`} tone={balance <= 0.5 ? "success" : "review"} />{reported ? <small>Actualizado {dateTime(row.reported_at)}</small> : null}{evidence ? <button className="small-command" title={`Descargar ${evidence.file_name}`} disabled={Boolean(busy)} type="button" onClick={() => void runAction(`download-${evidence.id}`, () => downloadAccountingEvidence(evidence.storage_path!, evidence.file_name), "Respaldo descargado.")}><Download size={14} /> {evidence.file_name}</button> : null}</td></tr>;
+        return <tr key={row.id}><td data-label="Proveedor"><strong>{row.supplier_name}</strong><small>{row.supplier_tax_id || ""}</small></td><td data-label="Documento">{row.document_number}</td><td data-label="Emisión">{date(row.issued_on)}</td><td data-label="Vencimiento">{date(row.due_on)}<small>{agingLabel(row.due_on)}</small></td><td data-label="Original">{clp(row.original_amount_clp)}</td><td data-label="Abonos Facto">{reported ? clp(row.reported_paid_amount_clp) : "Sin dato Facto"}<small>Aplicado en CRM: {clp(row.paid_amount_clp)}</small></td><td data-label="Saldo operativo"><strong>{clp(balance)}</strong><small>Saldo CRM: {clp(row.balance_clp)}</small>{offsets.has(row.id) && <small>{offsets.get(row.id)}</small>}</td><td data-label="Estado y respaldo"><Status value={`${state}${reported ? " en Facto" : ""}`} tone={balance <= 0.5 ? "success" : "review"} />{reported ? <small>Actualizado {dateTime(row.reported_at)}</small> : null}{evidence ? <button className="small-command" title={`Descargar ${evidence.file_name}`} disabled={Boolean(busy)} type="button" onClick={() => void runAction(`download-${evidence.id}`, () => downloadAccountingEvidence(evidence.storage_path!, evidence.file_name), "Respaldo descargado.")}><Download size={14} /> {evidence.file_name}</button> : null}<InvoiceOffset data={data} busy={busy} runAction={runAction} purchase={row} /></td></tr>;
       })}</Table> : <Empty icon={Search} text="No hay cuentas por pagar que coincidan con los filtros." />}
     </section>
   </div>;

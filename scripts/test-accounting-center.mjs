@@ -1413,5 +1413,7 @@ await assert.rejects(
 
 const { testCheckReview } = await import("./test-check-review.mjs");
 await testCheckReview(db, entityId, adminId, bancoEstado.rows[0].id);
+const { testInvoiceOffset } = await import("./test-invoice-offset.mjs");
+await testInvoiceOffset(db, entityId, adminId);
 
 console.log("Centro contable: migración, doble partida, inmutabilidad, reversa, balances y cierre verificados.");
