@@ -33,7 +33,12 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
   }, [query, brand, stock, list, threshold, offset, refreshedAt, userId]);
   function update(key: string, value: string) {
     setOffset(0);
-    setParams(current => { const next = new URLSearchParams(current); value ? next.set(`inventory_${key}`, value) : next.delete(`inventory_${key}`); return next; }, { replace: true });
+    setParams(current => {
+      const next = new URLSearchParams(current);
+      if (value) next.set(`inventory_${key}`, value);
+      else next.delete(`inventory_${key}`);
+      return next;
+    }, { replace: true });
   }
   function search(e: FormEvent) { e.preventDefault(); update("query", draft.trim()); }
   function clear() {
@@ -47,13 +52,20 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
   const prompt = `Consulta el inventario${query ? ` de ${query}` : " completo"}${brand ? ` de la marca ${brand}` : ""}: unidades, costo total y valor de venta neto. Filtro de stock: ${stock}.${stock === "low" ? ` Umbral: menos de ${threshold} unidades.` : ""}${list ? ` Lista Facto: ${list}.` : ""} Incluye cobertura, moneda y fechas de origen.`;
   const copilot = `/copiloto?inventory_query=${encodeURIComponent(prompt)}`;
   return <section className="overview-section inventory-overview" id="inventario" aria-label="Inventario actual" aria-busy={busy}>
-    <div className="overview-heading"><div><h2><Boxes size={21} /> {filtered ? "Inventario filtrado" : "Inventario actual"}</h2><p>Existencias guardadas · Facto y catálogo · independiente del período de ventas</p></div>
+    <div className="overview-heading"><div><h2><Boxes size={21} /> {filtered ? "Inventario filtrado" : "Inventario actual"}</h2><p>Existencias de Facto · Última sincronización guardada · Independiente del período de ventas</p></div>
       <Link className="overview-icon" to={copilot} aria-label="Consultar inventario en Copiloto" title="Consultar inventario en Copiloto"><Sparkles size={19} /></Link></div>
     {error && <p className="overview-warning" role="alert">{error}</p>}
     {totals && totals.by_currency.length > 1 && <label className="inventory-currency">Moneda<select aria-label="Moneda de valorización" value={code} onChange={e => setCurrency(e.target.value)}>{totals.by_currency.map(v => <option key={v.currency}>{v.currency}</option>)}</select></label>}
     <dl className="inventory-totals">
       <div><dt>Inventario a costo{conditional ? " referencial" : " registrado"}</dt><dd>{busy ? "Cargando…" : money(values?.cost_reference, code)}</dd><small>{conditional ? `Supone ${code} para ${number(values?.conditional_cost_products)} SKU con moneda pendiente` : `Costo informado · ${code}`}</small></div>
-      <div><dt>Unidades disponibles</dt><dd>{busy ? "Cargando…" : number(totals?.available_units)}</dd><small>{number(totals?.available_products)} SKU con stock · {number(totals?.matched_products)} SKU en el filtro</small></div>
+      <div>
+        <dt>Unidades disponibles</dt>
+        <dd>{busy ? "Cargando…" : number(totals?.available_units)}</dd>
+        <small>{number(totals?.available_products)} SKU con stock · {number(totals?.matched_products)} SKU en el filtro</small>
+        {totals && totals.negative_stock_products > 0 && <small className="inventory-net">
+          Saldo neto conocido: <strong>{number(totals.known_net_units)}</strong> · {number(totals.negative_units)} unidades en {number(totals.negative_stock_products)} SKU negativos
+        </small>}
+      </div>
       <div><dt>Valor potencial de venta neto</dt><dd>{busy ? "Cargando…" : money(values?.net_sale_value, code)}</dd><small>Sin IVA · {code} · no son ventas realizadas</small></div>
     </dl>
     {conditional && <p className="inventory-coverage">Costo con moneda confirmada: {money(values?.cost_verified, code)}. Parte condicional: {money(values?.cost_conditional, code)}.</p>}
@@ -63,7 +75,7 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
       <form className="inventory-filters" onSubmit={search}>
         <label>Producto o SKU<div className="inventory-search"><input aria-label="Producto o SKU del inventario" value={draft} onChange={e => setDraft(e.target.value)} maxLength={160} /><button className="overview-icon" title="Buscar inventario" aria-label="Buscar inventario" type="submit"><Search size={18} /></button></div></label>
         <label>Marca<select aria-label="Marca del inventario" value={brand} onChange={e => update("brand", e.target.value)}><option value="">Todas</option>{[...new Set([...(data?.available_brands || []), ...(brand ? [brand] : [])])].map(b => <option key={b}>{b}</option>)}</select></label>
-        <label>Stock<select aria-label="Estado del inventario" value={stock} onChange={e => update("stock_filter", e.target.value)}><option value="all">Todos</option><option value="available">Con stock</option><option value="zero">Stock cero</option><option value="unknown">Por verificar</option><option value="low">Stock bajo</option><option value="without_movement">Sin movimiento observado</option><option value="without_cost">Costo por confirmar</option></select></label>
+        <label>Stock<select aria-label="Estado del inventario" value={stock} onChange={e => update("stock_filter", e.target.value)}><option value="all">Todos</option><option value="available">Con stock</option><option value="zero">Stock cero</option><option value="negative">Saldo negativo</option><option value="unknown">Por verificar</option><option value="low">Stock bajo</option><option value="without_movement">Sin movimiento observado</option><option value="without_cost">Costo por confirmar</option></select></label>
         {stock === "low" && <label>Menos de<input aria-label="Umbral de stock bajo" type="number" min="0" max="1000000" value={threshold} onChange={e => update("threshold", e.target.value || "0")} /></label>}
         {(data?.available_lists.length || 0) > 1 && <label>Lista Facto<select aria-label="Lista de venta del inventario" value={list} onChange={e => update("list_id", e.target.value)}><option value="">Seleccionar lista</option>{data?.available_lists.map(l => <option key={l}>{l}</option>)}</select></label>}
         {filtered && <button type="button" className="overview-icon" title="Quitar filtros de inventario" aria-label="Quitar filtros de inventario" onClick={clear}><X size={18} /></button>}

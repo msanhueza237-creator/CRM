@@ -178,6 +178,7 @@ export function resolveProducts(
   details: Row[],
   catalog: Row[],
   finance: boolean,
+  stockPolicy: "facto" | "commercial" = "commercial",
 ): Row[] {
   const groups = new Map<
     string,
@@ -201,7 +202,8 @@ export function resolveProducts(
   details.forEach((r) => add("details", r));
   for (const row of catalogVariants(catalog)) {
     const key = skuKey(row.sku);
-    if (!excluded.has(key) || groups.has(key)) add("catalog", row);
+    // Warehouse reports can use store metadata, but never store-only products.
+    if (groups.has(key) || (stockPolicy === "commercial" && !excluded.has(key))) add("catalog", row);
   }
   return [...groups.entries()].map(([sku, group]) => {
     const warnings: string[] = [];
@@ -241,7 +243,7 @@ export function resolveProducts(
       ? numeric(s.available_units)
       : null;
     const catalogRow = group.catalog.length === 1 ? group.catalog[0] : null;
-    const catalogStock = catalogRow?.last_synced_at && Number.isFinite(Date.parse(String(catalogRow.last_synced_at)))
+    const catalogStock = stockPolicy === "commercial" && catalogRow?.last_synced_at && Number.isFinite(Date.parse(String(catalogRow.last_synced_at)))
       ? numeric(catalogRow.catalog_stock) : null;
     const useCatalog = !direct.present && snapshotStock === null && catalogStock !== null;
     const stock = duplicate || badId

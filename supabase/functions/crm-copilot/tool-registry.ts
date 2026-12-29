@@ -547,8 +547,8 @@ export class ToolRegistry {
     this.add(
       "get_inventory_valuation",
       "products",
-      "Totales actuales de inventario guardado: unidades, stock por SKU, costo y valor potencial de venta neto. Usa para stock total, capital en inventario, total a costo o filtros del agente logistico. Calcula TODAS las coincidencias antes de paginar. Conserva query, brand y stock_filter. Costos solo para Finanzas/Administrador; importes por moneda, costo referencial separado del confirmado. No usa compras ni saldo contable como stock.",
-      { ...paging, brand: string, list_id: string, stock_filter: choice("all", "available", "zero", "unknown", "low", "without_movement", "without_cost"), threshold: integer(0, 1000000), sort: choice("name", "units") },
+      "Totales de inventario guardado de Facto, sin stock de Tiendanube: unidades disponibles, saldo neto, stock por SKU, costo y valor potencial de venta neto. Usa para stock total, capital en inventario, total a costo o filtros del agente logistico. Calcula TODAS las coincidencias antes de paginar. Conserva query, brand y stock_filter. Costos solo para Finanzas/Administrador; importes por moneda, costo referencial separado del confirmado. No usa compras ni saldo contable como stock.",
+      { ...paging, brand: string, list_id: string, stock_filter: choice("all", "available", "zero", "negative", "unknown", "low", "without_movement", "without_cost"), threshold: integer(0, 1000000), sort: choice("name", "units") },
       async (args) => {
         const finance = canReadDomain(this.source.actor.role, "finance");
         if (!finance && args.stock_filter === "without_cost") throw new CopilotDataError("Tu perfil no autoriza consultar costos.", "FORBIDDEN");
@@ -562,7 +562,7 @@ export class ToolRegistry {
           confirmations = object(settings[0]?.confirmations);
         }
         const computed = inventoryValuation(snapshots, details, catalog, args,
-          factoCurrencies(typeof Deno !== "undefined" ? Deno.env.get("FACTO_CURRENCY_MAP_JSON") : undefined), confirmations, finance);
+          factoCurrencies(typeof Deno !== "undefined" ? Deno.env.get("FACTO_CURRENCY_MAP_JSON") : undefined), confirmations, finance, "facto");
         const pathParams = new URLSearchParams();
         for (const key of ["query", "brand", "stock_filter", "list_id", "threshold"]) if (args[key] != null) pathParams.set(`inventory_${key}`, String(args[key]));
         const path = finance ? `/dashboard${pathParams.size ? `?${pathParams}` : ""}#inventario` : "/contenido?view=library";
@@ -571,8 +571,8 @@ export class ToolRegistry {
             ...(finance ? ["unit_cost:Costo unitario", "cost_currency:Moneda costo confirmada", "assumed_cost_currency:Moneda supuesta", "cost_value:Costo total confirmado", "conditional_cost_value:Costo total condicional"] : []),
             "stock_updated_at:Fecha stock", "price_updated_at:Fecha precio", ...(finance ? ["cost_updated_at:Fecha costo"] : [])), path, args,
           [...computed.warnings, "No se suman fuentes ni listas de precios. Stock positivo por SKU; moneda desconocida y datos faltantes no equivalen a cero. El inventario no se agrega al resultado operativo ni al efectivo disponible."]);
-        const { records: _records, warnings: _warnings, complete, ...summary } = computed;
-        result.data = { ...object(result.data), ...summary };
+        const { totals, filters, available_lists, available_brands, source_dates, complete } = computed;
+        result.data = { ...object(result.data), totals, filters, available_lists, available_brands, source_dates };
         result.summary = inventorySummaryText(object(result.data));
         result.coverage.complete = complete;
         if (!complete) result.status = "partial";

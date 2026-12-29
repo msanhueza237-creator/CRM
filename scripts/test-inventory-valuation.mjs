@@ -19,11 +19,13 @@ function detail(id, stock = 2, cost = 100, currency = "39") {
 function calculate(details, { args = {}, catalog = [], snapshots = [], confirmations = {}, finance = true } = {}) {
   return inventoryValuation(snapshots, details, catalog, args, factoCurrencies(), confirmations, finance);
 }
-function fixture(role = "administrador", details = Array.from({ length: 52 }, (_, i) => detail(i + 1))) {
+function fixture(role = "administrador", details = Array.from({ length: 52 }, (_, i) => detail(i + 1)), catalog = [], snapshots = []) {
   const accesses = [];
   const fetcher = async (input, init) => {
     const url = new URL(input); accesses.push({ url: url.toString(), method: init?.method || "GET" });
     let values = [];
+    if (url.pathname.endsWith("facto_inventory_status")) values = snapshots;
+    if (url.pathname.endsWith("content_products")) values = catalog;
     if (url.pathname.endsWith("integration_records")) values = url.searchParams.get("resource") === "eq.product_details" ? details : [];
     if (url.pathname.endsWith("accounting_entities")) values = url.searchParams.has("active") ? [{ id: "entity" }] : [{ confirmations: {} }];
     const offset = Number(url.searchParams.get("offset") || 0), limit = Number(url.searchParams.get("limit") || 10000);
@@ -56,6 +58,52 @@ test("Los SKU retirados no vuelven por el catalogo ni duplican la valorizacion",
   assert.equal(result.totals.available_units, 20);
   assert.equal(result.totals.by_currency[0].cost_verified, 2000);
   assert.equal(calculate([current], { snapshots, catalog, args: { query: "ABC" } }).totals.matched_products, 0);
+});
+
+test("Dashboard y Copiloto usan solo cantidades de Facto sin perder marcas ni el catalogo comercial", async () => {
+  const details = [detail(1, 5), detail(2, -2), detail(3, 0)];
+  const catalog = [
+    { sku: "ST-1", brand: "Marca", stock: 900, last_synced_at: stamp },
+    { sku: "ST-3", stock: 100, last_synced_at: stamp },
+    { sku: "VENTA", stock: 18, last_synced_at: stamp },
+    { sku: "PACK", variants: [{ sku: "VAR-1", stock_management: true, stock: 40 }, { sku: "VAR-2", stock_management: true, stock: 34 }], last_synced_at: stamp },
+  ];
+  const f = fixture("administrador", details, catalog);
+  const read = async args => (await f.registry.execute("get_inventory_valuation", args)).data;
+  const all = await read({ limit: 1 });
+  assert.equal(all.totals.matched_products, 3);
+  assert.equal(all.totals.available_units, 5);
+  assert.equal(all.totals.known_net_units, 3);
+  assert.equal(all.totals.negative_units, -2);
+  assert.equal(all.totals.zero_stock_products, 1);
+  assert.equal(all.totals.by_currency[0].cost_verified, 500);
+  assert.equal((await read({ brand: "Marca" })).totals.available_units, 5);
+  const negative = await read({ stock_filter: "negative" });
+  assert.equal(negative.totals.available_units, 0);
+  assert.equal(negative.totals.known_net_units, -2);
+  assert.equal(negative.records[0].sku, "ST-2");
+  assert.deepEqual(negative.totals.by_currency, []);
+  assert.equal(calculate(details, { catalog }).totals.available_units, 97);
+});
+
+test("Facto sin cantidad no hereda stock de la tienda ni lo convierte en cero", async () => {
+  const catalog = [{ sku: "ST-1", stock: 18, last_synced_at: stamp }];
+  const details = [detail(1, null)];
+  const f = fixture("administrador", details, catalog);
+  const missing = await f.registry.execute("get_inventory_valuation", {});
+  assert.equal(missing.data.totals.available_units, null);
+  assert.equal(missing.data.totals.known_net_units, null);
+  const mixed = fixture("administrador", [...details, detail(2, 12), detail(3, -2)], catalog);
+  const partial = await mixed.registry.execute("get_inventory_valuation", {});
+  assert.equal(partial.data.totals.known_net_units, 10);
+  assert.equal(partial.data.totals.unknown_stock_products, 1);
+  assert.equal(partial.status, "partial");
+  assert.equal(missing.data.totals.unknown_stock_products, 1);
+  const storeOnly = fixture("administrador", [], catalog);
+  assert.equal((await storeOnly.registry.execute("get_inventory_valuation", {})).status, "unavailable");
+  const snapshots = [{ is_current: true, payload: { sku: "ST-1", stock_known: true, available_units: 7 }, updated_at: stamp }];
+  const fromSnapshot = fixture("administrador", details, catalog, snapshots);
+  assert.equal((await fromSnapshot.registry.execute("get_inventory_valuation", {})).data.totals.available_units, 7);
 });
 
 test("Costos sin moneda son referenciales; nunca se mezclan USD con CLP", () => {

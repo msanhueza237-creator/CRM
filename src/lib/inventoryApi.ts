@@ -34,6 +34,9 @@ export interface InventoryResult extends CopilotReadResult {
       matched_products: number;
       available_products: number;
       available_units: number | null;
+      known_net_units: number | null;
+      negative_units: number;
+      negative_stock_products: number;
       unknown_stock_products: number;
       missing_confirmed_cost_products?: number;
       conditional_cost_products?: number;

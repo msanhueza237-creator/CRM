@@ -26,10 +26,12 @@ const validDate = (value: unknown) => typeof value === "string" && Number.isFini
 export function inventoryValuation(
   snapshots: Row[], details: Row[], catalog: Row[], args: Row,
   currencies: Record<string, string>, confirmations: Row, finance: boolean,
+  stockPolicy: "facto" | "commercial" = "commercial",
 ) {
   if (!snapshots.length && !details.length && !catalog.length) throw new CopilotDataError("No hay inventario disponible para valorizar.");
   if (!finance && args.stock_filter === "without_cost") throw new CopilotDataError("Tu perfil no autoriza consultar costos.", "FORBIDDEN");
-  const all = resolveProducts(snapshots, details, catalog, false);
+  const all = resolveProducts(snapshots, details, catalog, false, stockPolicy);
+  if (stockPolicy === "facto" && !all.length) throw new CopilotDataError("No hay existencias de Facto disponibles para consultar.");
   const prices = productPrices(snapshots, details, catalog, { list_id: args.list_id }, currencies);
   const costs = finance ? productProfitability(details, catalog, { list_id: args.list_id }, currencies, confirmations).records : [];
   const priceGroups = new Map<string, Row[]>();
@@ -73,6 +75,7 @@ export function inventoryValuation(
     switch (args.stock_filter) {
       case "available": return stock !== null && stock > 0;
       case "zero": return stock === 0;
+      case "negative": return stock !== null && stock < 0;
       case "unknown": return stock === null;
       case "low": return stock !== null && stock >= 0 && stock < Number(args.threshold ?? 10);
       case "without_movement": return stock !== null && stock > 0 && p.units_sold === 0;
@@ -103,7 +106,8 @@ export function inventoryValuation(
   const missingCosts = positive.filter(p => p.cost_value == null).length;
   const conditionalCosts = positive.filter(p => p.conditional_cost_value != null).length;
   const missingCostValues = positive.filter(p => p.cost_reference_value == null).length;
-  const negativeStock = known.filter(p => Number(p.stock) < 0).length;
+  const negative = known.filter(p => Number(p.stock) < 0);
+  const negativeStock = negative.length;
   const dates = records.flatMap(p => [p.stock_updated_at, p.price_updated_at, ...(finance ? [p.cost_updated_at] : [])]).map(validDate).filter((d): d is string => !!d).sort();
   if (missingStock) warnings.push(`${missingStock} SKU tienen stock desconocido; no se consideran agotados ni se valorizan.`);
   if (missingPrices) warnings.push(`${missingPrices} SKU con stock no tienen precio neto verificable en la lista seleccionada.`);
@@ -111,11 +115,13 @@ export function inventoryValuation(
   if (finance && missingCostValues) warnings.push(`${missingCostValues} SKU con stock no tienen costo valorizable; no se consideran de costo cero.`);
   if (negativeStock) warnings.push(`${negativeStock} SKU tienen stock negativo; se excluyen de las unidades disponibles y la valorizacion.`);
   if (records.some(p => p.match_type === "approximate_name")) warnings.push("Coincidencias aproximadas por nombre: confirmar el filtro antes de usar estos totales.");
-  const unidentified = catalog.filter(p => !String(p.sku || "").trim() && !(Array.isArray(p.variants) && p.variants.some(v => v && typeof v === "object" && String(v.sku || "").trim()))).length;
+  const unidentified = stockPolicy === "facto" ? 0 : catalog.filter(p => !String(p.sku || "").trim() && !(Array.isArray(p.variants) && p.variants.some(v => v && typeof v === "object" && String(v.sku || "").trim()))).length;
   if (unidentified) warnings.push(`${unidentified} productos de catalogo sin SKU no se suman a identidades verificadas.`);
   return {
     records, totals: { matched_products: records.length, available_products: positive.length,
       available_units: !records.length || known.length ? sum(positive.map(p => p.stock)) : null, unidentified_catalog_products: unidentified,
+      known_net_units: !records.length || known.length ? sum(known.map(p => p.stock)) : null,
+      negative_units: sum(negative.map(p => p.stock)),
       zero_stock_products: known.filter(p => p.stock === 0).length, unknown_stock_products: missingStock,
       negative_stock_products: negativeStock, missing_price_products: missingPrices,
       ...(finance ? { missing_confirmed_cost_products: missingCosts, conditional_cost_products: conditionalCosts,
@@ -131,7 +137,8 @@ export function inventoryValuation(
 export function inventorySummaryText(data: Row): string {
   const totals = data.totals as Row;
   const num = (v: unknown) => v == null ? "no disponible" : Number(v).toLocaleString("es-CL", { maximumFractionDigits: 2 });
-  const lines = [`Inventario filtrado: ${totals.matched_products} SKU; ${num(totals.available_units)} unidades disponibles registradas. Totales sobre todas las coincidencias, no solo esta pagina.`];
+  const lines = [`Inventario Facto filtrado: ${totals.matched_products} SKU; ${num(totals.available_units)} unidades disponibles registradas. Totales sobre todas las coincidencias, no solo esta pagina.`];
+  if (totals.negative_stock_products) lines.push(`Saldo neto conocido: ${num(totals.known_net_units)}. Saldos negativos: ${num(totals.negative_units)} unidades en ${totals.negative_stock_products} SKU.`);
   for (const c of totals.by_currency as Row[]) {
     if (c.cost_reference != null) lines.push(`Costo ${c.currency}: ${num(c.cost_reference)}${Number(c.conditional_cost_products) > 0 ? ` referencial, incluye ${num(c.cost_conditional)} con moneda pendiente (supone ${c.currency}). Parte con moneda confirmada: ${num(c.cost_verified)}` : " registrado"}.`);
     if (c.net_sale_value != null) lines.push(`Venta potencial neta ${c.currency}: ${num(c.net_sale_value)}. No son ventas realizadas ni caja.`);
