@@ -22,6 +22,7 @@ import { productSales } from "./product-sales.ts";
 import { withFactoSaleXml } from "./facto-sale-xml.ts";
 import { productProfitability } from "./product-profitability.ts";
 import { inventoryValuation, inventorySummaryText } from "./inventory-valuation.ts";
+import { reviewedPurchases, type PurchaseReference } from "./inventory-purchases.ts";
 import { agentReport, agentSectionRows } from "./agent-reports.ts";
 import { prospectingReport } from "./prospecting-report.ts";
 import { financialPeriod, comparePeriods, customerAnalytics } from "./business-analytics.ts";
@@ -556,20 +557,36 @@ export class ToolRegistry {
         const details = await this.source.records("product_details");
         const catalog = await this.source.all(`content_products?select=${inventoryCatalogFields}&order=id.asc`);
         let confirmations: Row = {};
+        let purchases = new Map<string, PurchaseReference>();
+        let purchaseWarning = false;
         if (finance) {
           const entity = await this.source.entity();
           const settings = await this.source.select(`accounting_entities?select=confirmations:settings->copilot_cost_currency_confirmations&id=eq.${entity}`);
           confirmations = object(settings[0]?.confirmations);
+          try {
+            const documents = await this.source.all(
+              `accounting_source_documents?select=entity_id,external_id,source_type,document_type,folio,issued_on,currency,status,lines:raw_payload->details&entity_id=eq.${entity}&source_type=eq.FACTO&document_type=eq.purchase_document&issued_on=gte.2026-06-22&order=id.asc`,
+            );
+            purchases = await reviewedPurchases(entity, details, documents);
+          } catch {
+            // An unavailable purchase source must not hide the stock provided by Facto.
+            purchaseWarning = true;
+          }
         }
         const computed = inventoryValuation(snapshots, details, catalog, args,
-          factoCurrencies(typeof Deno !== "undefined" ? Deno.env.get("FACTO_CURRENCY_MAP_JSON") : undefined), confirmations, finance, "facto");
+          factoCurrencies(typeof Deno !== "undefined" ? Deno.env.get("FACTO_CURRENCY_MAP_JSON") : undefined), confirmations, finance, "facto", purchases);
+        if (purchaseWarning) {
+          computed.complete = false;
+          computed.warnings.push("No se pudieron verificar las compras. Solo se incluyen costos de ficha.");
+        }
         const pathParams = new URLSearchParams();
         for (const key of ["query", "brand", "stock_filter", "list_id", "threshold"]) if (args[key] != null) pathParams.set(`inventory_${key}`, String(args[key]));
         const path = finance ? `/dashboard${pathParams.size ? `?${pathParams}` : ""}#inventario` : "/contenido?view=library";
         const result = tableResult("get_inventory_valuation", finance ? "finance" : "products", "Inventario y valorizacion", computed.records,
           columns("sku:SKU", "name:Producto", "brand:Marca", "stock:Unidades", "net_price:Precio neto unitario", "price_currency:Moneda venta", "net_sale_value:Valor venta neto",
             ...(finance ? ["unit_cost:Costo unitario", "cost_currency:Moneda costo confirmada", "assumed_cost_currency:Moneda supuesta", "cost_value:Costo total confirmado", "conditional_cost_value:Costo total condicional"] : []),
-            "stock_updated_at:Fecha stock", "price_updated_at:Fecha precio", ...(finance ? ["cost_updated_at:Fecha costo"] : [])), path, args,
+            "stock_updated_at:Fecha stock", "price_updated_at:Fecha precio", ...(finance ? ["cost_updated_at:Fecha costo",
+              "purchase_folio:Compra Facto", "purchase_date:Fecha compra", "purchase_unit_clp:Neto compra CLP", "purchase_mode:Uso de compra"] : [])), path, args,
           [...computed.warnings, "No se suman fuentes ni listas de precios. Stock positivo por SKU; moneda desconocida y datos faltantes no equivalen a cero. El inventario no se agrega al resultado operativo ni al efectivo disponible."]);
         const { totals, filters, available_lists, available_brands, source_dates, complete } = computed;
         result.data = { ...object(result.data), totals, filters, available_lists, available_brands, source_dates };

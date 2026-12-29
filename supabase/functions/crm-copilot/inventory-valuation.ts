@@ -2,6 +2,7 @@ import { CopilotDataError, normalized, numeric, type Row } from "./contracts.ts"
 import { findProducts, resolveProducts } from "./product-resolution.ts";
 import { productPrices } from "./product-prices.ts";
 import { productProfitability } from "./product-profitability.ts";
+import type { PurchaseReference } from "./inventory-purchases.ts";
 
 const scale = 1000000n;
 function fixed(value: unknown): bigint | null {
@@ -27,6 +28,7 @@ export function inventoryValuation(
   snapshots: Row[], details: Row[], catalog: Row[], args: Row,
   currencies: Record<string, string>, confirmations: Row, finance: boolean,
   stockPolicy: "facto" | "commercial" = "commercial",
+  purchases: ReadonlyMap<string, PurchaseReference> = new Map(),
 ) {
   if (!snapshots.length && !details.length && !catalog.length) throw new CopilotDataError("No hay inventario disponible para valorizar.");
   if (!finance && args.stock_filter === "without_cost") throw new CopilotDataError("Tu perfil no autoriza consultar costos.", "FORBIDDEN");
@@ -57,6 +59,14 @@ export function inventoryValuation(
       const saleValue = price?.currency && price.price_updated_at ? multiply(stock, net) : null;
       const costValue = costCurrency && cost?.cost_updated_at ? multiply(stock, unitCost) : null;
       const conditionalValue = conditionalCurrency && cost?.cost_updated_at ? multiply(stock, unitCost) : null;
+      const reviewed = finance && stockPolicy === "facto" ? purchases.get(String(p.sku)) : undefined;
+      const purchase = reviewed && p.stock_source === "facto_product_details" && stock !== null && stock > 0 &&
+        Number.isSafeInteger(stock) && stock <= reviewed.ceiling && validDate(p.stock_updated_at) &&
+        String(p.stock_updated_at).slice(0, 10) >= reviewed.date &&
+        (reviewed.comparison ? conditionalCurrency === "CLP" && conditionalValue != null : unitCost === null && !costCurrency)
+        ? reviewed : null;
+      const purchaseValue = purchase ? multiply(stock, purchase.unit) : null;
+      const fallback = purchase && !purchase.comparison ? purchaseValue : null;
       return {
         sku: p.sku, name: p.name, brand: (p.brands as string[]).join(", "), stock,
         stock_source: p.stock_source, stock_updated_at: p.stock_updated_at, stock_warnings: p.stock_warnings,
@@ -66,8 +76,10 @@ export function inventoryValuation(
         match_type: p.match_type || "exact_terms", updated_at: p.stock_updated_at,
         ...(finance ? { unit_cost: unitCost, cost_currency: costCurrency, cost_value: costValue,
           assumed_cost_currency: conditionalCurrency, conditional_cost_value: conditionalValue,
-          cost_reference_value: costValue ?? conditionalValue, cost_updated_at: cost?.cost_updated_at || null,
-          cost_status: costCurrency && unitCost !== null ? "confirmed_currency" : conditionalCurrency ? "conditional_currency" : "unavailable" } : {}),
+          ...(purchase ? { purchase_folio: purchase.folio, purchase_date: purchase.date, purchase_unit_clp: purchase.unit,
+            purchase_value_clp: purchaseValue, purchase_mode: purchase.comparison ? "comparison" : "reference" } : {}),
+          cost_reference_value: costValue ?? conditionalValue ?? fallback, cost_updated_at: cost?.cost_updated_at || null,
+          cost_status: fallback != null ? "purchase_reference" : costCurrency && unitCost !== null ? "confirmed_currency" : conditionalCurrency ? "conditional_currency" : "unavailable" } : {}),
       };
     });
   records = records.filter(p => {
@@ -88,16 +100,24 @@ export function inventoryValuation(
   const currencyCodes = new Set<string>();
   for (const p of positive) {
     if (p.price_currency) currencyCodes.add(String(p.price_currency));
+    if (finance && p.purchase_mode === "reference") currencyCodes.add("CLP");
     if (finance && (p.cost_currency || p.assumed_cost_currency)) currencyCodes.add(String(p.cost_currency || p.assumed_cost_currency));
   }
   const byCurrency = [...currencyCodes].sort().map(currency => {
     const sale = positive.filter(p => p.price_currency === currency && p.net_sale_value !== null);
     const verified = positive.filter(p => p.cost_currency === currency && p.cost_value != null);
     const conditional = positive.filter(p => p.assumed_cost_currency === currency && p.conditional_cost_value != null);
+    const references = currency === "CLP" ? positive.filter(p => p.purchase_mode === "reference") : [];
+    const compared = currency === "CLP" ? conditional.filter(p => p.purchase_mode === "comparison") : [];
+    const valued = [...verified, ...conditional, ...references];
     return { currency, net_sale_value: sale.length ? sum(sale.map(p => p.net_sale_value)) : null, sale_products: sale.length,
       ...(finance ? { cost_verified: verified.length ? sum(verified.map(p => p.cost_value)) : null,
         cost_conditional: conditional.length ? sum(conditional.map(p => p.conditional_cost_value)) : null,
-        cost_reference: verified.length + conditional.length ? sum([...verified, ...conditional].map(p => p.cost_reference_value)) : null,
+        cost_reference: valued.length ? sum(valued.map(p => p.cost_reference_value)) : null,
+        ...(references.length ? { purchase_reference: sum(references.map(p => p.purchase_value_clp)),
+          purchase_products: references.length, purchase_units: sum(references.map(p => p.stock)) } : {}),
+        ...(compared.length ? { comparison_products: compared.length, comparison_units: sum(compared.map(p => p.stock)),
+          comparison_purchase: sum(compared.map(p => p.purchase_value_clp)), comparison_catalog: sum(compared.map(p => p.conditional_cost_value)) } : {}),
         cost_products: verified.length, conditional_cost_products: conditional.length } : {}),
     };
   });
@@ -140,7 +160,10 @@ export function inventorySummaryText(data: Row): string {
   const lines = [`Inventario Facto filtrado: ${totals.matched_products} SKU; ${num(totals.available_units)} unidades disponibles registradas. Totales sobre todas las coincidencias, no solo esta pagina.`];
   if (totals.negative_stock_products) lines.push(`Saldo neto conocido: ${num(totals.known_net_units)}. Saldos negativos: ${num(totals.negative_units)} unidades en ${totals.negative_stock_products} SKU.`);
   for (const c of totals.by_currency as Row[]) {
-    if (c.cost_reference != null) lines.push(`Costo ${c.currency}: ${num(c.cost_reference)}${Number(c.conditional_cost_products) > 0 ? ` referencial, incluye ${num(c.cost_conditional)} con moneda pendiente (supone ${c.currency}). Parte con moneda confirmada: ${num(c.cost_verified)}` : " registrado"}.`);
+    if (c.cost_reference != null) lines.push(`Costo ${c.currency}: ${num(c.cost_reference)}${c.conditional_cost_products || c.purchase_products ? " referencial" : " registrado"}.`);
+    if (c.conditional_cost_products) lines.push(`Incluye ${num(c.cost_conditional)} con moneda pendiente (supone ${c.currency}). Parte con moneda confirmada: ${num(c.cost_verified)}.`);
+    if (c.purchase_products) lines.push(`Incluye ${num(c.purchase_reference)} CLP de ${c.purchase_products} SKU sin costo de ficha, al neto de compra revisado. No es costo contable.`);
+    if (c.comparison_products) lines.push(`Comparacion de ${c.comparison_products} SKU: fichas ${num(c.comparison_catalog)} CLP, compras ${num(c.comparison_purchase)} CLP. No sumar la diferencia.`);
     if (c.net_sale_value != null) lines.push(`Venta potencial neta ${c.currency}: ${num(c.net_sale_value)}. No son ventas realizadas ni caja.`);
   }
   const dates = data.source_dates as Row;

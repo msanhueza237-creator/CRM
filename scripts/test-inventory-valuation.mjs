@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { inventoryValuation } from "../supabase/functions/crm-copilot/inventory-valuation.ts";
+import { reviewedPurchases, reviewKey } from "../supabase/functions/crm-copilot/inventory-purchases.ts";
 import { factoCurrencies } from "../supabase/functions/crm-copilot/product-prices.ts";
 import { CopilotSources } from "../supabase/functions/crm-copilot/sources.ts";
 import { ToolRegistry } from "../supabase/functions/crm-copilot/tool-registry.ts";
@@ -35,6 +36,52 @@ function fixture(role = "administrador", details = Array.from({ length: 52 }, (_
   const actor = { id: "actor", role, accessToken: "user" };
   return { registry: new ToolRegistry(new CopilotSources(config, actor, undefined, fetcher)), accesses, fetcher, config, actor };
 }
+
+test("Compras revisadas: referencia solo si falta costo, comparacion no aditiva y precedencia de ficha", async () => {
+  const a = detail(1, 3), b = detail(2, 4);
+  a.payload.cost = { value: null, currency_id: null };
+  b.payload.cost.currency_id = null;
+  const lines = [a, b].map(r => ({ line_description: r.payload.name, quantity: "10.0000", unit_price: "150.00" }));
+  const doc = { entity_id: "e", external_id: "doc", source_type: "FACTO", document_type: "purchase_document",
+    status: "validated", folio: "10", issued_on: "2026-08-10", currency: "CLP", lines };
+  const approvals = new Map();
+  for (const r of [a, b]) approvals.set(await reviewKey(["e", "doc", "10", doc.issued_on, r.external_id,
+    r.payload.sku, r.payload.name.toUpperCase(), "10", "150", r === a ? "-" : "100"]), 4);
+  const run = async (items = [a,b], docs = [doc], args = {}, finance = true, policy = "facto") =>
+    inventoryValuation([], items, [], args, factoCurrencies(), {}, finance, policy,
+      await reviewedPurchases("e", items, docs, approvals));
+  const result = await run();
+  const total = result.totals.by_currency[0];
+  assert.equal(total.cost_reference, 850);
+  assert.equal(total.cost_verified, null);
+  assert.equal(total.purchase_reference, 450);
+  assert.equal(total.comparison_catalog, 400);
+  assert.equal(total.comparison_purchase, 600);
+  assert.equal(result.records[0].unit_cost, null);
+  assert.equal(result.records[0].cost_status, "purchase_reference");
+  assert.equal(result.records[1].cost_reference_value, 400);
+  assert.equal(result.totals.missing_cost_products, 0);
+  assert.equal(result.totals.missing_confirmed_cost_products, 2);
+  assert.equal(result.complete, false);
+  assert.equal((await run([a,b], [doc], {query:"ST-1"})).totals.by_currency[0].cost_reference, 450);
+  assert.doesNotMatch(JSON.stringify(await run([a,b], [doc], {}, false)), /purchase_|comparison_/);
+  assert.doesNotMatch(JSON.stringify(await run([a,b], [doc], {}, true, "commercial")), /purchase_|comparison_/);
+  for (const docs of [[doc,doc], [doc,{...doc,issued_on:"2026-09-01"}], [{...doc,entity_id:"other"}],
+    [{...doc,status:"cancelled"}], [{...doc,currency:"USD"}], [{...doc,lines:[{...lines[0],unit_price:155}]}],
+    [{...doc,lines:[...lines,lines[0]]}], [{...doc,lines:[]}], []]) {
+    assert.equal((await run([a],docs)).records[0].cost_reference_value, null);
+  }
+  for (const qty of ["0","-1","5"]) {
+    const changed = structuredClone(a);
+    changed.payload.inventories.details[0].available_quantity = qty;
+    assert.equal((await run([changed])).records[0].cost_reference_value, null);
+  }
+  const other = structuredClone(b);
+  other.payload.name = a.payload.name;
+  assert.equal((await reviewedPurchases("e", [a,other], [doc], approvals)).size, 0);
+  assert.equal((await run([detail(1, 3, 200)])).records[0].cost_reference_value, 600);
+  assert.equal((await run([a])).records[0].purchase_folio, "10");
+});
 
 test("Stock, costo y venta neta se calculan por SKU sin duplicar fuentes", () => {
   const computed = calculate([detail(1), detail(2, 3)], { snapshots: [{ external_id: "1", payload: { sku: "ST-1", source_product_id: 1, stock_known: true, available_units: 900 } }],

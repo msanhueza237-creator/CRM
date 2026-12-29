@@ -49,6 +49,8 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
   const values = totals?.by_currency.find(c => c.currency === currency) || totals?.by_currency[0];
   const code = values?.currency || currency;
   const conditional = (values?.conditional_cost_products || 0) > 0;
+  const comparison = values?.comparison_purchase != null && values.comparison_catalog != null
+    ? values.comparison_purchase - values.comparison_catalog : null;
   const prompt = `Consulta el inventario${query ? ` de ${query}` : " completo"}${brand ? ` de la marca ${brand}` : ""}: unidades, costo total y valor de venta neto. Filtro de stock: ${stock}.${stock === "low" ? ` Umbral: menos de ${threshold} unidades.` : ""}${list ? ` Lista Facto: ${list}.` : ""} Incluye cobertura, moneda y fechas de origen.`;
   const copilot = `/copiloto?inventory_query=${encodeURIComponent(prompt)}`;
   return <section className="overview-section inventory-overview" id="inventario" aria-label="Inventario actual" aria-busy={busy}>
@@ -57,7 +59,7 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
     {error && <p className="overview-warning" role="alert">{error}</p>}
     {totals && totals.by_currency.length > 1 && <label className="inventory-currency">Moneda<select aria-label="Moneda de valorización" value={code} onChange={e => setCurrency(e.target.value)}>{totals.by_currency.map(v => <option key={v.currency}>{v.currency}</option>)}</select></label>}
     <dl className="inventory-totals">
-      <div><dt>Inventario a costo{conditional ? " referencial" : " registrado"}</dt><dd>{busy ? "Cargando…" : money(values?.cost_reference, code)}</dd><small>{conditional ? `Supone ${code} para ${number(values?.conditional_cost_products)} SKU con moneda pendiente` : `Costo informado · ${code}`}</small></div>
+      <div><dt>Inventario a costo{conditional || values?.purchase_products ? " referencial" : " registrado"}</dt><dd>{busy ? "Cargando…" : money(values?.cost_reference, code)}</dd><small>{conditional ? `Supone ${code} para ${number(values?.conditional_cost_products)} SKU con moneda pendiente` : values?.purchase_products ? "Incluye referencias de compra · CLP" : `Costo informado · ${code}`}</small></div>
       <div>
         <dt>Unidades disponibles</dt>
         <dd>{busy ? "Cargando…" : number(totals?.available_units)}</dd>
@@ -69,6 +71,13 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
       <div><dt>Valor potencial de venta neto</dt><dd>{busy ? "Cargando…" : money(values?.net_sale_value, code)}</dd><small>Sin IVA · {code} · no son ventas realizadas</small></div>
     </dl>
     {conditional && <p className="inventory-coverage">Costo con moneda confirmada: {money(values?.cost_verified, code)}. Parte condicional: {money(values?.cost_conditional, code)}.</p>}
+    {!!values?.purchase_products && <p className="inventory-coverage">
+      <strong>Compras incluidas: {money(values.purchase_reference)}</strong> · {number(values.purchase_products)} SKU sin costo en ficha · {number(values.purchase_units)} unidades al precio neto de compra. No es costo contable.
+    </p>}
+    {comparison != null && <details className="inventory-detail">
+      <summary><span>Comparación de compras · {number(values?.comparison_products)} SKU · Diferencia {money(comparison)}</span><ChevronDown size={18} /></summary>
+      <p className="inventory-coverage">{number(values?.comparison_units)} unidades · Fichas de Facto: {money(values?.comparison_catalog)} · Neto de compra: {money(values?.comparison_purchase)}. El inventario conserva el costo de ficha. La diferencia no se suma.</p>
+    </details>}
     {totals && <p className="inventory-coverage">{number(totals.unknown_stock_products)} SKU sin stock confirmado · {number(totals.missing_cost_products)} con stock sin costo valorizable · {number(totals.missing_price_products)} con stock sin precio</p>}
     <details className="inventory-detail" open={filtered || undefined}>
       <summary><span>Detalle y filtros de inventario</span><ChevronDown size={18} /></summary>
@@ -83,8 +92,15 @@ export function InventoryOverview({ refreshedAt, userId }: { refreshedAt: string
       {!busy && data && !data.records.length && <p className="inventory-coverage">Sin productos para estos filtros.</p>}
       {!!data?.records.length && <div className="inventory-table-scroll"><table><caption>Productos del inventario</caption><thead><tr><th>Producto / SKU</th><th>Unidades</th><th>Costo unitario</th><th>Total a costo</th><th>Precio neto</th><th>Total venta neta</th></tr></thead><tbody>{data.records.map(row => <tr key={row.sku}>
         <td><strong>{row.name}</strong><small>{row.sku} · {row.brand}</small><small>Stock: {date(row.stock_updated_at)}</small></td><td>{number(row.stock)}</td>
-        <td>{money(row.unit_cost, row.cost_currency || row.assumed_cost_currency || null)}<small>{row.assumed_cost_currency ? "Moneda supuesta" : row.cost_currency || "Moneda por confirmar"}</small><small>{date(row.cost_updated_at)}</small></td>
-        <td>{money(row.cost_reference_value, row.cost_currency || row.assumed_cost_currency || null)}<small>{row.assumed_cost_currency ? "Referencial" : "Registrado"}</small></td>
+        <td>{row.purchase_mode === "reference" ? money(row.purchase_unit_clp) : <>
+          {money(row.unit_cost, row.cost_currency || row.assumed_cost_currency || null)}
+          <small>{row.assumed_cost_currency ? "Moneda supuesta" : row.cost_currency || "Moneda por confirmar"}</small><small>{date(row.cost_updated_at)}</small>
+        </>}
+          {row.purchase_mode && <small>Compra Facto N.º {row.purchase_folio} · {row.purchase_date?.split("-").reverse().join("/")}
+            {row.purchase_mode === "comparison" && <> · Neto {money(row.purchase_unit_clp)} (solo comparación)</>}
+          </small>}
+        </td>
+        <td>{money(row.cost_reference_value, row.purchase_mode === "reference" ? "CLP" : row.cost_currency || row.assumed_cost_currency || null)}<small>{row.purchase_mode === "reference" ? "Referencia de compra" : row.cost_reference_value == null ? "Sin valorizar" : row.assumed_cost_currency ? "Referencial" : "Registrado"}</small></td>
         <td>{money(row.net_price, row.price_currency)}<small>{date(row.price_updated_at)}</small></td><td>{money(row.net_sale_value, row.price_currency)}</td>
       </tr>)}</tbody></table></div>}
       <nav className="inventory-pagination" aria-label="Paginación del inventario"><button className="overview-icon" type="button" title="Página anterior del inventario" aria-label="Página anterior del inventario" disabled={busy || offset === 0} onClick={() => setOffset(Math.max(0, offset - 25))}><ChevronLeft size={18} /></button><span>{data?.records.length ? `${offset + 1}–${offset + data.records.length}` : "0"} de {number(totals?.matched_products)}</span><button className="overview-icon" type="button" title="Página siguiente del inventario" aria-label="Página siguiente del inventario" disabled={busy || result?.coverage.nextOffset == null} onClick={() => setOffset(result?.coverage.nextOffset || 0)}><ChevronRight size={18} /></button></nav>

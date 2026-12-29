@@ -8,6 +8,13 @@ export interface InventoryCurrency {
   cost_reference?: number | null;
   cost_products?: number;
   conditional_cost_products?: number;
+  purchase_reference?: number;
+  purchase_products?: number;
+  purchase_units?: number;
+  comparison_products?: number;
+  comparison_units?: number;
+  comparison_purchase?: number;
+  comparison_catalog?: number;
   net_sale_value: number | null;
   sale_products: number;
 }
@@ -23,6 +30,10 @@ export interface InventoryRecord {
   cost_currency?: string | null;
   assumed_cost_currency?: string | null;
   cost_reference_value?: number | null;
+  purchase_mode?: "reference" | "comparison";
+  purchase_folio?: string;
+  purchase_date?: string;
+  purchase_unit_clp?: number;
   stock_updated_at: string | null;
   cost_updated_at?: string | null;
   price_updated_at: string | null;
