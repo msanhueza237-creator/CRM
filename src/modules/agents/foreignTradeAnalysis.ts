@@ -40,15 +40,17 @@ async function readAllIntegrationRows(
 ) {
   if (!supabase) throw new Error("Supabase no está configurado.");
   const rows: IntegrationPayloadRecord[] = [];
+  const inventory = provider === "facto" && resources.length === 1 && resources[0] === "inventory_snapshots";
   for (let from = 0; ; from += 1000) {
     let query = supabase
-      .from("integration_records")
+      .from(inventory ? "facto_inventory_status" : "integration_records")
       .select(columns)
       .eq("provider", provider);
+    if (inventory) query = query.eq("is_current", true);
     query = resources.length === 1
       ? query.eq("resource", resources[0])
       : query.in("resource", resources);
-    const { data, error } = await query.range(from, from + 999);
+    const { data, error } = await query.order("id").range(from, from + 999);
     if (error) throw error;
     rows.push(...((data ?? []) as unknown as IntegrationPayloadRecord[]));
     if ((data ?? []).length < 1000) break;

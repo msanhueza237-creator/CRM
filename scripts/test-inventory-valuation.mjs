@@ -5,7 +5,10 @@ import { factoCurrencies } from "../supabase/functions/crm-copilot/product-price
 import { CopilotSources } from "../supabase/functions/crm-copilot/sources.ts";
 import { ToolRegistry } from "../supabase/functions/crm-copilot/tool-registry.ts";
 import { centralHandler } from "../supabase/functions/crm-copilot/central.ts";
-import { runOrchestrator } from "../supabase/functions/crm-copilot/orchestrator.ts";
+import { runOrchestrator as runCoreOrchestrator } from "../supabase/functions/crm-copilot/orchestrator.ts";
+import { offlineRouter } from "./fixtures/offline-model-router.mjs";
+
+const runOrchestrator = options => runCoreOrchestrator({ ...options, modelRouter: offlineRouter(options) });
 
 const stamp = "2026-09-15T12:00:00Z";
 function detail(id, stock = 2, cost = 100, currency = "39") {
@@ -38,6 +41,21 @@ test("Stock, costo y venta neta se calculan por SKU sin duplicar fuentes", () =>
   assert.equal(computed.totals.by_currency[0].cost_verified, 500);
   assert.equal(computed.totals.by_currency[0].net_sale_value, 1252.5);
   assert.equal(computed.records[0].net_price, 250.5, "No resta IVA una segunda vez al precio neto");
+});
+
+test("Los SKU retirados no vuelven por el catalogo ni duplican la valorizacion", () => {
+  const snapshots = [
+    { is_current: false, payload: { sku: " abc ", stock_known: true, available_units: 10 } },
+    { is_current: true, payload: { sku: "ST-1", stock_known: true, available_units: 10 } },
+  ];
+  const catalog = [{ sku: "ABC", stock: 10, name: "Bomba anterior" }];
+  const current = detail(1, 10), different = detail(2, 10);
+  different.payload.name = current.payload.name;
+  const result = calculate([current, different], { snapshots, catalog });
+  assert.equal(result.totals.matched_products, 2);
+  assert.equal(result.totals.available_units, 20);
+  assert.equal(result.totals.by_currency[0].cost_verified, 2000);
+  assert.equal(calculate([current], { snapshots, catalog, args: { query: "ABC" } }).totals.matched_products, 0);
 });
 
 test("Costos sin moneda son referenciales; nunca se mezclan USD con CLP", () => {
@@ -96,6 +114,7 @@ test("El registro entrega totales sobre 52 productos incluso con paginas de 25",
   assert.equal(first.data.totals.by_currency[0].cost_verified, 10400);
   assert.equal(first.coverage.nextOffset, 25); assert.equal(last.coverage.nextOffset, undefined);
   assert.equal(first.continuation.toolName, "get_inventory_valuation");
+  assert.ok(f.accesses.some(a => a.url.includes("/facto_inventory_status?") && a.url.includes("is_current")));
   assert.ok(f.accesses.every(a => a.method === "GET"));
 });
 

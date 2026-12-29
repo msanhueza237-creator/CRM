@@ -993,10 +993,10 @@ async function loadAllSnapshots(): Promise<Snapshot[]> {
   const pageSize = 1000;
   for (let from = 0; ; from += pageSize) {
     const { data, error } = await supabase
-      .from("integration_records")
+      .from("facto_inventory_status")
       .select("payload")
-      .eq("provider", "facto")
-      .eq("resource", "inventory_snapshots")
+      .eq("is_current", true)
+      .order("id")
       .range(from, from + pageSize - 1);
     if (error) throw error;
     const rows = (data ?? []) as Array<{ payload: Snapshot }>;

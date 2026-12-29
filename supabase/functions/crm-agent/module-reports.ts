@@ -74,7 +74,7 @@ export async function buildBusinessModuleReport(task: Row, profile: Row, read: M
 
   // Reuse the same SKU identity/warehouse precedence used by the Copilot's catalog.
   const catalog = await read.all("content_products", inventoryCatalogFields);
-  const snapshots = await read.all("integration_records", "id,external_id,payload,updated_at", { provider: "facto", resource: "inventory_snapshots" });
+  const snapshots = await read.all("facto_inventory_status", "id,external_id,payload,updated_at,is_current");
   const details = await read.all("integration_records", "id,external_id,payload,updated_at", { provider: "facto", resource: "product_details" });
   const products = resolveProducts(snapshots, details, catalog.filter((row) => row.source_status !== "deleted"), false);
   const stockUnknown = products.filter((row) => row.stock_known !== true);

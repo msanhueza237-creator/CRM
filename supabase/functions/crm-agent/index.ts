@@ -992,8 +992,8 @@ async function collectExecutiveSignals(
     whatsappRepliesResult, tasksResult, integrationsResult, financeResult, commercialResult] = await Promise.all([
     supabase.from("integration_records").select("external_id,payload,updated_at")
       .eq("provider", "facto").eq("resource", "document_details").order("updated_at", { ascending: false }).limit(120),
-    supabase.from("integration_records").select("external_id,payload,updated_at")
-      .eq("provider", "facto").eq("resource", "inventory_snapshots").order("updated_at", { ascending: false }).limit(400),
+    supabase.from("facto_inventory_status").select("external_id,payload,updated_at")
+      .eq("is_current", true).order("updated_at", { ascending: false }).limit(400),
     supabase.from("action_proposals").select("id,kind,title,summary,risk_level,created_at")
       .eq("status", "pending").order("created_at", { ascending: false }).limit(50),
     supabase.from("email_campaign_recipients")

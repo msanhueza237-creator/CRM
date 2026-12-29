@@ -3,7 +3,7 @@
 --
 -- Principios:
 -- - import_shipments y foreign_trade_operation_lines siguen siendo la fuente oficial.
--- - Facto se consume en modo solo lectura desde integration_records.
+-- - Requiere facto_inventory_status.sql. No modifica los registros originales.
 -- - Las recomendaciones no modifican stock, compras, documentos ni costos oficiales.
 -- - Solo el agente foreign_trade con una tarea arrendada puede obtener el contexto sensible.
 
@@ -260,8 +260,8 @@ begin
   v_lead_days := v_production_days + v_sea_days + v_customs_days + v_delay_days;
   v_effective_target_days := greatest(v_target_days, v_lead_days + v_safety_days);
   select max(updated_at) into v_source_observed_at
-  from public.integration_records
-  where provider = 'facto' and resource = 'inventory_snapshots';
+  from public.facto_inventory_status
+  where is_current;
 
   insert into public.foreign_trade_intelligence_snapshots(
     operation_id, task_id, scope, as_of_date, assumptions, source_observed_at,
@@ -296,10 +296,8 @@ begin
         coalesce(nullif(trim(payload->>'name'), ''), nullif(trim(payload->>'product_name'), ''), trim(payload->>'sku')) as product_name,
         payload,
         updated_at
-      from public.integration_records
-      where provider = 'facto'
-        and resource = 'inventory_snapshots'
-        and nullif(trim(payload->>'sku'), '') is not null
+      from public.facto_inventory_status
+      where is_current
       order by upper(trim(payload->>'sku')), updated_at desc
     ), operation_units as (
       select
@@ -529,10 +527,8 @@ begin
         select distinct on (upper(trim(source.payload->>'sku')))
           source.payload,
           source.updated_at
-        from public.integration_records source
-        where source.provider = 'facto'
-          and source.resource = 'inventory_snapshots'
-          and nullif(trim(source.payload->>'sku'), '') is not null
+        from public.facto_inventory_status source
+        where source.is_current
         order by upper(trim(source.payload->>'sku')), source.updated_at desc
         limit 5000
       ) record

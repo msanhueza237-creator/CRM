@@ -586,6 +586,9 @@ assert.match(phase18Migration, /recognized_supplier_code/i);
 await db.exec(phase18Migration);
 await db.exec(phase18Migration);
 
+const inventoryStatus = await readFile(new URL("../supabase/facto_inventory_status.sql", import.meta.url), "utf8");
+await db.exec(inventoryStatus);
+await db.exec(inventoryStatus);
 const phase19Migration = await readFile(
   new URL("../supabase/foreign_trade_center_phase19_intelligence.sql", import.meta.url),
   "utf8",
@@ -1170,6 +1173,57 @@ assert.equal(detail.rows[0].detail.costs.length, 1);
 assert.equal(detail.rows[0].detail.totals.registered_merchandise, 84);
 assert.equal(detail.rows[0].detail.totals.total_cbm, 0.048);
 assert.equal(detail.rows[0].detail.totals.costs_clp, 98025);
+
+// Simula un lote que repite un ID ajeno en todos sus resúmenes de stock.
+await db.exec("begin");
+try {
+  const insert = (resource, key, payload, day = 2, provider = "facto") => db.query(
+    "insert into public.integration_records(provider,resource,external_id,payload,observed_at) values ($1,$2,$3,$4::jsonb,$5)",
+    [provider, resource, key, JSON.stringify(payload), "2026-08-0" + day],
+  );
+  const snapshot = (sku, id, qty = 1, day = 1, name = sku) => insert("inventory_snapshots", sku,
+    { sku, source_product_id: id, available_units: qty, name }, day);
+  const product = (id, sku, name = sku) => insert("product_details", String(id), { sku, product_id: id, name });
+  await product(450, "OTRO");
+  for (const [i, qty] of [10, 10, 8, 10, 10, 8, 10].entries()) {
+    await snapshot("ANTES-" + i, 450, qty, 1, "Valvula " + i);
+    await snapshot("NUEVO-" + i, 450, qty, 2, "Valvula " + i);
+    await product(285 + i, " nuevo-" + i + " ", "Valvula " + i);
+  }
+  await snapshot("ANOMALO", 700);
+  await insert("product_details", "700", { sku: "OTRO", product_id: 701 });
+  await snapshot("SIN-ID", null);
+  await snapshot("MAS-RECIENTE", 450, 1, 3);
+  await snapshot("MISMA-FECHA", 450, 1, 2);
+  await snapshot("ANTERIOR", 900);
+  await product(900, "NUEVO");
+  await snapshot("NUEVO", 900, 1, 2);
+  await snapshot("SIN-RESPALDO", 450);
+  await snapshot("NOMBRE-AMBIGUO", 450, 1, 1, "Generico");
+  await product(901, "UNO", "Generico");
+  await product(902, "DOS", "Generico");
+  await snapshot("UNO", 450, 1, 2, "Generico");
+  await snapshot("DOS", 450, 1, 2, "Generico");
+  await snapshot("SOLO-NOMBRE", null, 1, 1, "Valvula 0");
+  await snapshot("SIN-RESUMEN-NUEVO", 903);
+  await product(903, "FALTA-REFRESCAR");
+  await insert("inventory_snapshots", "EXTERNO", { sku: "EXTERNO" }, 1, "otra");
+  const { rows: inventory } = await db.query("select external_id, is_current, payload from public.facto_inventory_status order by external_id");
+  const retired = inventory.filter(r => !r.is_current);
+  assert.deepEqual(retired.map(r => r.external_id), [...Array.from({ length: 7 }, (_, i) => "ANTES-" + i), "ANTERIOR"].sort());
+  assert.equal(retired.filter(r => r.payload.source_product_id === 450).reduce((n, r) => n + r.payload.available_units, 0), 66);
+  assert.equal(inventory.length, 26);
+  const preview = await db.query("select public.run_foreign_trade_intelligence(null,'{}'::jsonb,null) as id");
+  const recommendations = (await db.query(
+    "select sku from public.replenishment_recommendations where snapshot_id=$1",
+    [preview.rows[0].id],
+  )).rows.map(r => r.sku);
+  assert.ok(recommendations.includes("NUEVO-0"));
+  assert.ok(retired.every(r => !recommendations.includes(r.external_id)));
+  assert.equal((await db.query("select count(*)::int n from public.integration_records where resource='inventory_snapshots'")).rows[0].n, 27);
+} finally {
+  await db.exec("rollback");
+}
 
 // La inteligencia usa Facto en solo lectura y deja una foto reproducible.
 await db.query(

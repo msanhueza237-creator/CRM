@@ -130,6 +130,9 @@ export class CopilotSources {
     });
   }
   records(resource: string, provider = "facto") {
+    if (provider === "facto" && resource === "inventory_snapshots") {
+      return this.all("facto_inventory_status?select=id,external_id,payload,updated_at,is_current&order=id.asc");
+    }
     return this.all(
       `integration_records?select=id,external_id,payload,updated_at&provider=eq.${encodeURIComponent(provider)}&resource=eq.${encodeURIComponent(resource)}&order=id.asc`,
     );

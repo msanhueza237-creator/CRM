@@ -192,9 +192,17 @@ export function resolveProducts(
     }
     groups.get(sku)![kind].push(record);
   };
-  snapshots.forEach((r) => add("snapshots", r));
+  // A store variant must not restore stock under a retired Facto code.
+  const excluded = new Set<string>();
+  for (const record of snapshots) {
+    if (record.is_current === false) excluded.add(skuKey(object(record.payload).sku));
+    else add("snapshots", record);
+  }
   details.forEach((r) => add("details", r));
-  catalogVariants(catalog).forEach((r) => add("catalog", r));
+  for (const row of catalogVariants(catalog)) {
+    const key = skuKey(row.sku);
+    if (!excluded.has(key) || groups.has(key)) add("catalog", row);
+  }
   return [...groups.entries()].map(([sku, group]) => {
     const warnings: string[] = [];
     const sorted = (values: Row[]) =>

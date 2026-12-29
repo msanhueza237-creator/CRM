@@ -14,7 +14,7 @@ function reader() {
     companies: Array.from({ length: 1101 }, (_, i) => ({ id: `company-${i}`, name: `Empresa ${i}`, next_follow_up: '2026-09-09', updated_at: '2026-09-01' })),
     interactions: [{ id: 'activity', company_id: 'company-1' }],
     content_products: [{ id: 'catalog', sku: 'P1', name: 'Producto', brand: 'Marca', source_status: 'active' }],
-    inventory_snapshots: [{ external_id: 'P1', payload: { sku: 'P1', name: 'Producto', stock_known: true, available_units: 10 }, updated_at: '2026-09-08' }],
+    facto_inventory_status: [{ external_id: 'P1', is_current: true, payload: { sku: 'P1', name: 'Producto', stock_known: true, available_units: 10 }, updated_at: '2026-09-08' }],
     product_details: [], campaigns: [{ id: 'campaign', status: 'borrador' }],
     content_publications: [{ id: 'publication', status: 'pending_approval' }], content_schedules: [],
     import_shipments: [{ id: 'op', status: 'in_transit', operation_type: 'simulation', base_currency: 'USD' }],
@@ -26,7 +26,11 @@ function reader() {
   };
   const calls = [];
   const api = {
-    all: async (table, _select, filters) => { const key = table === 'integration_records' ? filters.resource : table; calls.push(key); assert.ok(key in data, `Unexpected source ${key}`); return data[key]; },
+    all: async (table, _select, filters) => {
+      const key = table === 'integration_records' ? filters.resource : table;
+      if (key === 'facto_inventory_status') assert.match(_select, /is_current/);
+      calls.push(key); assert.ok(key in data, `Unexpected source ${key}`); return data[key];
+    },
     accounting: async () => ({ warnings: ['Costo provisional'], evidence: [{ accounting_module_report: { module: 'accounting-center', metrics: { net_sales: 123, receivables: 42 }, source_as_of: '2026-09-08' } }] }),
   };
   return { api, data, calls };
@@ -57,7 +61,7 @@ test('Revoked module or requester permissions fail closed', async () => {
   await assert.rejects(buildBusinessModuleReport(task('logistics'), profile, api, '2026-09-09T14:00:00Z'), /forbidden/);
 });
 test('An ambiguous SKU is unknown, never zero or added together', async () => {
-  const { api, data } = reader(); data.inventory_snapshots.push({ ...data.inventory_snapshots[0], external_id: 'other' });
+  const { api, data } = reader(); data.facto_inventory_status.push({ ...data.facto_inventory_status[0], external_id: 'other' });
   const result = await buildBusinessModuleReport(task('logistics'), profile, api, '2026-09-09T14:00:00Z');
   assert.equal(result.metrics.stock_unknown, 1); assert.equal(result.metrics.stockouts, 0);
 });
